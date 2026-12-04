@@ -1,7 +1,7 @@
 # BG Timers - World of Warcraft "Forever" (Classic Era based) battleground timer addon
 
-Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~3300 lines) + `BGTimers/BGTimers.toc`.
-Current version: 1.7.0. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
+Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~3600 lines) + `BGTimers/BGTimers.toc`.
+Current version: 1.8.0. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
 
 ## Folders and backup
 - **Edit here (main folder):** `D:\Projects\BGTimers`. `BGTimers.lua` and `BGTimers.toc` sit at the top level.
@@ -26,6 +26,11 @@ banners, themes, compact/detailed layout, mini view (`/bgt mini` or the -/+ head
   status word, fixed timer column; soft color at 30s, yellow pulse at 10s; a finished capture lingers 3s flashing the winner's color
   (`finished` table). Short names and wording live in `ShortName`/`Words`. Mini view: no section headers, shrinks to fit up to
   `db.miniFrame.h`.
+- **1.8.0**: full-view section headers are small gray titles with A/H/lost count chips; held objectives are slim dot rows (`db.slim`);
+  AB has a two-color score board with winner time that replaces the two score rows when both scores are known; row/banner tooltips;
+  shift-click posts a line to battleground chat (only ever from a click); `db.autoHide` (on) hides on leaving a BG; `db.combatMini`
+  (off) switches to mini in combat. Edge snapping was declined by the owner.
+- New helpers live in the table `X`: the main chunk is at Lua's 200-local limit, so add new things to a table, not new locals.
 - **Warsong Gulch**: flag return/respawn timers, capture score.
 - **Arathi Basin**: contested-base countdown (60s), base owners, Score section: real scores from the top status bar widget
   plus time-to-win using the rate for bases held (1->0.83/s, 2->1.11/s, 3->1.67/s, 4->3.33/s, 5->30/s; win at 2000).
@@ -71,5 +76,5 @@ Deliver builds as `BGTimers.zip` containing the `BGTimers/` folder (drop into `W
    boss, and `/bgt log chat` after a pull to get the real yell wording. The combat log is probably blocked on this client.
 6. Diagnostic commands for the owner: `/bgt probe`, `/bgt log`, `/bgt log chat`, `/bgt status`, `/bgt map`, `/bgt debug`, `/bgt test`, `/bgt boss`.
 7. The 1.7.0 look has not been seen in the real client (including the gear icon texture `Interface\Buttons\UI-OptionsButton`).
-8. Offered but not built: redesign items 7-13 (quiet section headers with chips, slim held rows, AB score strip with winner time,
-   row tooltips, shift-click to post to BG chat, auto hide/mini in combat, edge snapping).
+8. UNVERIFIED in the live client: whether addons may post to battleground chat on shift-click, StatusBar reverse fill
+   (Horde side of the AB board), and tooltips.

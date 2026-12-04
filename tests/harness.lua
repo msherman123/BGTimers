@@ -52,7 +52,7 @@ local SECRET = {}
 function issecretvalue(v) return v == SECRET end
 
 local src = assert(io.open(arg[1])):read("*a")
-src = src .. "\nBGT = { timers = timers, Tick = Tick, list = BuildList, mini = MiniList, db = function() return db end, words = Words, split = SplitBanners, strip = StripText, finished = finished, banners = banners, title = title, rows = rows }\n"
+src = src .. "\nBGT = { timers = timers, Tick = Tick, list = BuildList, mini = MiniList, db = function() return db end, words = Words, split = SplitBanners, strip = StripText, finished = finished, banners = banners, title = title, rows = rows, X = X, frame = function() return BGTimersFrame end }\n"
 assert(loadstring(src, "BGTimers"))("BGTimers")
 
 local ev, driver
@@ -201,4 +201,69 @@ db.classic = true; slash("mini"); ADV(1); slash("mini"); ADV(1); db.classic = fa
 BGTimersFrame.IsMouseOver = function() return true end; ADV(1)
 check(true, "classic border and hover draw without errors")
 check(db.texture == 2 and db.flatSkin, "old default bar style moved to flat once")
+-- 1.8.0: section chips, slim rows, score board, tooltips, chat post, auto hide, combat mini
+local X = BGT.X
+local function pl(t) return (tostring(t):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")) end
+BGTimersFrame.IsMouseOver = function() return false end
+db.mini = false; db.classic = false
+zone = "Alterac Valley"; fire("ZONE_CHANGED_NEW_AREA"); wipe(T); slash("test")
+BGTimersFrame:SetSize(290, 600); ADV(12)
+local hdr
+for _, e in ipairs(BGT.list()) do if e.header and e.title == "Graveyards" then hdr = e end end
+check(hdr and hdr.chips and hdr.chips.Alliance == 1 and hdr.chips.Horde == 1 and not hdr.counts, "section header carries counts for chips")
+local function find(key) for _, r in ipairs(BGT.rows) do if r.shown and r.key == key then return r end end end
+local held, live = find("o:Tower Point"), find("o:Iceblood Tower")
+check(held and held.h < 18 and held.slim.shown and pl(held.slim.text) == "Tower Point", "held objective is a slim row")
+check(live and live.h == 20 and not live.slim.shown, "capture stays a full row")
+check(pl(find("o:Stonehearth Bunker").slim.text) == "Stonehearth Bunker  destroyed", "destroyed slim row says so")
+db.slim = false; ADV(1); check(find("o:Tower Point").h == 20, "slim rows can be turned off"); db.slim = true
+-- chat lines and tooltips
+local E = {}
+for _, e in ipairs(BGT.list()) do if not e.header then E[e.key] = e end end
+local line = X.ChatLine(E["o:Iceblood Tower"])
+check(line:match("^Iceblood Tower falls to Alliance in %d+:%d%d$") ~= nil, "tower chat line (" .. line .. ")")
+check(X.ChatLine(E["o:Snowfall Graveyard"]):match("^Snowfall GY goes to Alliance in ") ~= nil, "graveyard chat line")
+check(X.ChatLine(E["o:Tower Point"]) == "Tower Point: held by Horde", "held chat line")
+check(X.ChatLine(E["boss:Drek'Thar"]) == "Drek'Thar engaged (64%)", "boss chat line")
+local head, lines = X.RowTip(E["o:Iceblood Tower"], NOW)
+check(head == "Iceblood Tower" and lines[1] == "Alliance attacking" and lines[2] == "Held by Horde", "capture tooltip")
+check(lines[#lines] == "Source: battleground message", "tooltip names the source")
+local sent = {}
+SendChatMessage = function(m, ch) sent[#sent + 1] = ch .. ":" .. m end
+local r = find("o:Tower Point")
+r.scripts.OnMouseUp(r, "LeftButton"); check(#sent == 0, "plain click posts nothing")
+IsShiftKeyDown = function() return true end
+r.scripts.OnMouseUp(r, "LeftButton"); r.scripts.OnMouseUp(r, "LeftButton")
+check(#sent == 1 and sent[1] == "INSTANCE_CHAT:Tower Point: held by Horde", "shift-click posts once")
+IsShiftKeyDown = function() return false end
+r.scripts.OnEnter(r); ADV(1); r.scripts.OnLeave(r)
+check(r.entry ~= nil, "row hover works")
+-- combat mini
+fire("PLAYER_REGEN_DISABLED"); check(not db.mini, "combat switch is off by default")
+db.combatMini = true
+fire("PLAYER_REGEN_DISABLED"); ADV(1); check(db.mini and db.combatSwitched, "combat switches to mini")
+fire("PLAYER_REGEN_ENABLED"); ADV(1); check(not db.mini, "full view returns after combat")
+fire("PLAYER_REGEN_DISABLED"); slash("mini"); slash("mini"); fire("PLAYER_REGEN_ENABLED")
+check(db.mini, "switching by hand cancels the automatic return")
+slash("mini")
+db.combatMini = false
+-- Arathi score board
+zone = "Arathi Basin"; fire("ZONE_CHANGED_NEW_AREA"); slash("score 1240 980"); ADV(2)
+local b = X.Board(BGT.list())
+check(b and b.Alliance.score == 1240 and b.Horde.score == 980, "score board data")
+check(find("score:Alliance") == nil, "board replaces the score rows")
+local function withEta(a, h)
+    return X.Board({ { score = 10, side = "Alliance", eta = a }, { score = 20, side = "Horde", eta = h } })
+end
+check(withEta(300, 252).winner == "Horde" and withEta(100, nil).winner == "Alliance" and withEta(nil, nil).winner == nil, "board picks the side finishing first")
+slash("mini"); ADV(1); slash("mini"); ADV(1)
+-- auto hide
+BGTimersFrame:Show()
+zone = "Stormwind City"; IsInInstance = function() return false, "none" end; fire("ZONE_CHANGED_NEW_AREA")
+check(not BGTimersFrame.shown, "window hides on leaving a battleground")
+IsInInstance = function() return true, "pvp" end; zone = "Warsong Gulch"; fire("ZONE_CHANGED_NEW_AREA")
+check(BGTimersFrame.shown, "window shows on entering")
+db.autoHide = false; IsInInstance = function() return false, "none" end; zone = "Stormwind City"; fire("ZONE_CHANGED_NEW_AREA")
+check(BGTimersFrame.shown, "auto hide can be turned off")
+local before = #sent; X.PostChat("x"); check(#sent == before, "nothing is posted outside a battleground")
 print("FAILS: " .. fails)

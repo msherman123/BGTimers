@@ -184,6 +184,9 @@ local function InitDB()
     -- 1.7.0 flat look: move the old default bar style to Flat, once
     if not db.flatSkin then db.flatSkin = true; if db.texture == 1 then db.texture = 2 end end
     if db.classic == nil then db.classic = false end
+    if db.slim == nil then db.slim = true end
+    if db.autoHide == nil then db.autoHide = true end
+    if db.combatMini == nil then db.combatMini = false end
     db.theme = db.theme or 1
     if db.banner == nil then db.banner = true end
     if db.announce == nil then db.announce = false end
@@ -1269,6 +1272,7 @@ local function BuildList()
             flash = (t.flashUntil and t.flashUntil > now) and true or false,
             sub = SubText(t),
             flashUntil = t.flashUntil, winAt = t.winAt, winner = t.winner,
+            started = t.start, approx = t.approx,
         }
         if t.static then
             e.static, e.text, e.rem, e.dur = true, t.text, 0, 1
@@ -1349,6 +1353,7 @@ local function BuildList()
                             rem = 0, dur = 1, section = "score", order = (side == "Alliance") and 1 or 2,
                             text = text, sub = sub, side = side, approx = not real,
                             score = (real and si.res) or (tallyOn and floor(abEst[side])) or nil,
+                            max = (real and si.max) or AB_WIN, bases = (real and si.bases) or n, eta = eta,
                         }
                         if eta and (not bestEta or eta < bestEta) then bestSide, bestEta = side, eta end
                     end
@@ -1400,18 +1405,19 @@ local function BuildList()
             if a.order ~= b.order then return a.order < b.order end
             return tostring(a.label) < tostring(b.label)
         end)
-        local counts
+        local counts, chips
         if sid == "score" then counts = scoreNote end
-        if sid == "bases" and GetCfg("ab", "baseSummary").enabled then
-            local a, h = 0, 0
+        if sid == "graveyards" or sid == "bunkers" or sid == "towers" or sid == "mines"
+           or (sid == "bases" and GetCfg("ab", "baseSummary").enabled) then
+            local c = { Alliance = 0, Horde = 0, lost = 0 }
             for _, e in ipairs(g) do
-                if e.static and e.owner == "Alliance" then a = a + 1
-                elseif e.static and e.owner == "Horde" then h = h + 1 end
+                if e.static and e.destroyed then c.lost = c.lost + 1
+                elseif e.static and c[e.owner] then c[e.owner] = c[e.owner] + 1 end
             end
-            counts = string.format("|T%s:12|t |cff%sAlliance %d|r  |T%s:12|t |cff%sHorde %d|r",
-                ICON.flagA, Hex(COLOR.Alliance), a, ICON.flagH, Hex(COLOR.Horde), h)
+            if c.Alliance + c.Horde + c.lost > 0 then chips = c end
         end
-        result[#result + 1] = { header = true, key = "hdr:" .. sid, title = SECTION_TITLE[sid] or sid, counts = counts }
+        result[#result + 1] = { header = true, key = "hdr:" .. sid, title = SECTION_TITLE[sid] or sid,
+            counts = counts, chips = chips }
         for _, e in ipairs(g) do result[#result + 1] = e end
     end
     for _, sid in ipairs(SECTION_ORDER[curBG or "any"]) do add(sid) end
@@ -1570,6 +1576,110 @@ local function SplitBanners(list)
         return a.key < b.key
     end)
     return out, bosses
+end
+
+local X = {}      -- helpers for tooltips, chat posting, slim rows and the score board
+
+do
+-- Arathi score board: needs both sides' scores
+function X.Board(list)
+    local s = {}
+    for _, e in ipairs(list) do if e.score then s[e.side] = e end end
+    local a, h = s.Alliance, s.Horde
+    if not (a and h) then return nil end
+    local winner, eta
+    if a.eta and (not h.eta or a.eta <= h.eta) then winner, eta = "Alliance", a.eta
+    elseif h.eta then winner, eta = "Horde", h.eta end
+    return { Alliance = a, Horde = h, winner = winner, eta = eta, approx = a.approx or h.approx }
+end
+
+local function Plain(s)
+    return (tostring(s):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|T.-|t", ""))
+end
+
+local function FullName(e)
+    return e.key:match("^boss:(.+)$") or e.label:match("^(.-) %- %a+ %a+ing$")
+        or e.label:match("^(.-) %- in conflict$") or e.label:match("^(.-) %- contested$") or e.label
+end
+
+-- One line for battleground chat (nil when there is nothing worth saying)
+function X.ChatLine(e)
+    if e.done or e.header then return nil end
+    local name = Words(e)
+    if e.key:match("^boss:") then
+        if e.engaged then return name .. " engaged" .. (e.hp and (" (" .. e.hp .. "%)") or "") end
+        return name .. " alerted (yell only)"
+    end
+    if e.section == "score" or e.key == "score" then return Plain(e.label .. ": " .. (e.text or "")) end
+    if e.conflict then return name .. ": in conflict" end
+    if e.static then
+        local word = OWNER_WORD[e.text]
+        if word == "destroyed" or word == "held" then return name .. ": " .. word end
+        if word then return name .. ": held by " .. word end
+        return Plain(name .. ": " .. (e.text or ""))
+    end
+    if e.up then return name .. ": " .. Fmt(e.rem) end
+    if e.capturer then
+        local goes = (e.section == "towers" or e.section == "bunkers") and " falls to " or " goes to "
+        return name .. goes .. e.capturer .. (e.approx and " in about " or " in ") .. Fmt(e.rem)
+    end
+    return Plain(name .. ": " .. Fmt(e.rem))
+end
+
+-- Tooltip for a row or banner: a title and a list of lines
+function X.RowTip(e, now)
+    local lines = {}
+    local function add(t) lines[#lines + 1] = t end
+    local since = e.started and Fmt(max(0, now - e.started))
+    if e.key:match("^boss:") then
+        add(e.engaged and "Seen fighting" or "Heard a yell only (could be a reset)")
+        if e.hp then add("Health " .. e.hp .. "%") end
+        if since then add("First noticed " .. since .. " ago") end
+    elseif e.done then
+        add("Timer finished")
+    elseif e.conflict then
+        if e.owner then add("Held by " .. e.owner) end
+        if e.capturer then add("Being taken by " .. e.capturer) end
+        add("The start was missed, so there is no timer")
+        add("Source: map")
+    elseif e.section == "score" or e.key == "score" then
+        add(Plain(e.text or ""))
+        if e.sub then add(e.sub) end
+    elseif e.static then
+        local word = OWNER_WORD[e.text]
+        if word == "destroyed" then add("Destroyed")
+        elseif word then add("Held by " .. (e.owner or "unknown"))
+        elseif e.text then add(Plain(e.text)) end
+        if since then add("Marked " .. since .. " ago") end
+    elseif e.capturer then
+        local verb = e.label:match(" %- %a+ (%a+ing)$") or "capturing"
+        add(e.capturer .. " " .. verb)
+        if e.owner then add("Held by " .. e.owner) end
+        add("Time left " .. Fmt(e.rem))
+        if since then add("Started " .. since .. " ago") end
+        add(e.approx and "Source: seen on the map (approximate)" or "Source: battleground message")
+    else
+        add((e.up and "Running for " or "Time left ") .. Fmt(e.rem))
+    end
+    return FullName(e), lines
+end
+
+-- Posting is only ever done from the player's own shift-click
+local lastPost = 0
+function X.PostChat(text)
+    if not text then return end
+    local say = "|cff55ccffBG Timers:|r "
+    if not (SendChatMessage and select(2, IsInInstance()) == "pvp") then
+        print(say .. "not in a battleground. Would post: " .. text)
+        return
+    end
+    if GetTime() - lastPost < 2 then return end
+    lastPost = GetTime()
+    if not pcall(SendChatMessage, text, "INSTANCE_CHAT") and not pcall(SendChatMessage, text, "BATTLEGROUND") then
+        print(say .. "this client did not allow posting: " .. text)
+    end
+end
+
 end
 
 ------------------------------------------------------------
@@ -1769,7 +1879,7 @@ end
 -- Rows
 local rows = {}
 local scroll = 1          -- index of the first entry shown (mouse wheel scrolls)
-local HDR_H = 14          -- section header height
+local HDR_H = 16          -- section header height
 
 local function ClearRowKey(row)
     if not row.key then return end
@@ -1812,18 +1922,65 @@ local function LayoutRow(r)
     r.bar:SetHeight(detailed and 17 or (ROW_H - 4))
     r.sub:ClearAllPoints()
     r.sub:SetPoint("TOPLEFT", r.bar, "BOTTOMLEFT", 2, -1)
-    for _, f in ipairs({ r.name, r.time, r.sub, r.hdr, r.hdrCount }) do
+    for _, f in ipairs({ r.name, r.time, r.sub, r.hdr, r.hdrCount, r.slim }) do
         f:SetShadowOffset(1, -1)
         f:SetShadowColor(0, 0, 0, 1)
     end
     r.name:SetFont(font, fs)
     r.time:SetFont(font, fs + (detailed and 1 or 0))
     r.sub:SetFont(font, max(8, fs - 2))
-    r.hdr:SetFont(font, fs)
+    r.hdr:SetFont(font, max(8, fs - 1))
     r.hdrCount:SetFont(font, max(8, fs - 1))
+    r.slim:SetFont(font, max(8, fs - 1))
+    for _, b in ipairs(r.chips) do b.text:SetFont(font, max(8, fs - 1)) end
     local tex = (db and db.mini) and "Interface\\Buttons\\WHITE8X8" or TexPath()   -- mini is always flat
     r.bar:SetStatusBarTexture(tex)
     r.barBG:SetTexture(tex)
+end
+
+do
+function X.ShowTip(self)
+    local e = self.entry
+    if not e then return end
+    local head, lines = X.RowTip(e, GetTime())
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:SetText(head)
+    for _, l in ipairs(lines) do GameTooltip:AddLine(l, 0.9, 0.9, 0.9) end
+    GameTooltip:AddLine("Right-click: clear", 0.6, 0.6, 0.6)
+    if X.ChatLine(e) then GameTooltip:AddLine("Shift-click: post to battleground chat", 0.6, 0.6, 0.6) end
+    GameTooltip:Show()
+end
+
+local function ClickRow(self, button)
+    if button == "RightButton" then
+        ClearRowKey(self)
+    elseif button == "LeftButton" and IsShiftKeyDown and IsShiftKeyDown() and self.entry then
+        X.PostChat(X.ChatLine(self.entry))
+    end
+end
+
+local function EnterRow(self) self.hover = true; X.ShowTip(self) end
+local function LeaveRow(self) self.hover = false; GameTooltip:Hide() end
+
+function X.Hoverable(f)
+    f:SetScript("OnMouseUp", ClickRow)
+    f:SetScript("OnEnter", EnterRow)
+    f:SetScript("OnLeave", LeaveRow)
+end
+
+function X.Unhover(f)
+    f.entry = nil
+    if f.hover then f.hover = false; GameTooltip:Hide() end
+end
+
+-- Held objectives shrink to a dot and a name in the full view
+function X.Slim(e)
+    return not db.mini and db.slim and e.static and OWNER_WORD[e.text] and not e.flash
+        and not (e.winAt and GetTime() - e.winAt < WIN_SHOW) and true or false
+end
+
+function X.SlimHeight() return max(13, (db.fontSize or 11) + 3) end
+
 end
 
 local function MakeRow(i)
@@ -1832,9 +1989,7 @@ local function MakeRow(i)
     r:EnableMouse(not (db and db.clickThrough))
     r:EnableMouseWheel(true)
     r:SetScript("OnMouseWheel", OnWheel)
-    r:SetScript("OnMouseUp", function(self, button)
-        if button == "RightButton" then ClearRowKey(self) end
-    end)
+    X.Hoverable(r)
 
     r.icon = r:CreateTexture(nil, "ARTWORK")
     r.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
@@ -1903,6 +2058,28 @@ local function MakeRow(i)
     r.hdrLine:SetPoint("RIGHT", r.hdrCount, "LEFT", -5, 0)
     if r.hdrLine.SetColorTexture then r.hdrLine:SetColorTexture(0.7, 0.7, 0.7, 0.35) else r.hdrLine:SetTexture(0.7, 0.7, 0.7, 0.35) end
 
+    -- slim row pieces
+    r.dot = r:CreateTexture(nil, "ARTWORK")
+    r.dot:SetSize(6, 6)
+    r.dot:SetPoint("LEFT", 7, 0)
+    r.slim = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    r.slim:SetPoint("LEFT", r.dot, "RIGHT", 6, 0)
+    r.slim:SetPoint("RIGHT", -18, 0)
+    r.slim:SetJustifyH("LEFT")
+    r.slim:SetWordWrap(false)
+
+    -- section header count chips: lost, Horde, Alliance from the right
+    r.chips = {}
+    for k, p in ipairs({ { "lost", 2, 42 }, { "Horde", 46, 28 }, { "Alliance", 76, 28 } }) do
+        local b = { side = p[1] }
+        b.bg = r:CreateTexture(nil, "ARTWORK")
+        b.bg:SetSize(p[3], 13)
+        b.bg:SetPoint("RIGHT", -p[2], 0)
+        b.text = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        b.text:SetPoint("CENTER", b.bg, "CENTER", 0, 0)
+        r.chips[k] = b
+    end
+
     LayoutRow(r)
     rows[i] = r
     return r
@@ -1912,13 +2089,54 @@ local function DrawRow(r, e, now)
     r.key, r.virtual = e.key, e.virtual
     r:SetAlpha(e.fade or 1)
 
+    r.dot:Hide(); r.slim:Hide()
+    for _, b in ipairs(r.chips) do b.bg:Hide(); b.text:Hide() end
+
     if e.header then
+        X.Unhover(r)
         r:SetHeight(HDR_H)
         r.key = nil
         r.icon:Hide(); r.clear:Hide(); r.bar:Hide(); r.sub:Hide(); r.stripe:Hide()
-        r.hdr:SetText(e.title); r.hdr:Show()
+        r.hdr:SetText(e.title:upper()); r.hdr:Show()
+        r.hdr:SetTextColor(0.55, 0.55, 0.58)
         r.hdrCount:SetText(e.counts or ""); r.hdrCount:Show()
-        r.hdrLine:Show()
+        r.hdrLine:Hide()
+        if e.chips then
+            for _, b in ipairs(r.chips) do
+                local n = e.chips[b.side]
+                if b.side ~= "lost" or n > 0 then
+                    local c = COLOR[b.side] or COLOR.destroyed
+                    Fill(b.bg, c[1], c[2], c[3], 0.28)
+                    if b.side == "lost" then
+                        b.text:SetText("|cffaaaaaalost " .. n .. "|r")
+                    else
+                        b.text:SetText(Tint(b.side, (b.side == "Alliance" and "A " or "H ") .. n))
+                    end
+                    b.bg:Show(); b.text:Show()
+                end
+            end
+        end
+        return
+    end
+
+    r.entry = e
+    if r.hover then X.ShowTip(r) end      -- keep an open tooltip current
+
+    if X.Slim(e) then
+        r:SetHeight(X.SlimHeight())
+        r.hdr:Hide(); r.hdrCount:Hide(); r.hdrLine:Hide()
+        r.icon:Hide(); r.bar:Hide(); r.sub:Hide(); r.stripe:Hide()
+        local name, status = Words(e)
+        local word = OWNER_WORD[e.text]
+        local c = e.color or COLOR.neutral
+        Fill(r.dot, c[1], c[2], c[3], 1)
+        r.dot:Show()
+        if word == "destroyed" or word == "held" then name = name .. "  |cff808080" .. status .. "|r" end
+        r.slim:SetTextColor(0.75, 0.75, 0.77)
+        r.slim:SetText(name)
+        r.slim:Show()
+        r.clear:Show()
+        r.x:SetAlpha(r:IsMouseOver() and 1 or 0)
         return
     end
 
@@ -2020,9 +2238,7 @@ local banners = {}
 
 local function MakeBanner(i)
     local f = CreateFrame("Frame", nil, frame)
-    f:SetScript("OnMouseUp", function(self, button)
-        if button == "RightButton" then ClearRowKey(self) end
-    end)
+    X.Hoverable(f)
     f:EnableMouseWheel(true)
     f:SetScript("OnMouseWheel", OnWheel)
     f.bg = f:CreateTexture(nil, "BACKGROUND")
@@ -2062,7 +2278,8 @@ local function DrawBanners(list, y, now)
         local f = banners[i] or MakeBanner(i)
         local c = e.color or COLOR.neutral
         local name, status = Words(e, db.mini)
-        f.key, f.virtual = e.key, e.virtual
+        f.key, f.virtual, f.entry = e.key, e.virtual, e
+        if f.hover then X.ShowTip(f) end
         f:SetHeight(h)
         f:ClearAllPoints()
         f:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, -(y + used + 2))
@@ -2083,8 +2300,83 @@ local function DrawBanners(list, y, now)
         f:Show()
         used = used + h + 2
     end
-    for i = #list + 1, #banners do banners[i].key = nil; banners[i]:Hide() end
+    for i = #list + 1, #banners do banners[i].key = nil; X.Unhover(banners[i]); banners[i]:Hide() end
     return used > 0 and (used + 2) or 0
+end
+
+do
+-- Arathi score board: one two-color strip, Alliance filling from the left and Horde from the right
+local board
+
+local function MakeBoard()
+    local f = CreateFrame("Frame", nil, frame)
+    f:SetHeight(20)
+    for _, side in ipairs({ "Alliance", "Horde" }) do
+        local b = CreateFrame("StatusBar", nil, f)
+        b:SetStatusBarTexture("Interface\\Buttons\\WHITE8X8")
+        b:SetMinMaxValues(0, 1)
+        b.track = b:CreateTexture(nil, "BACKGROUND")
+        b.track:SetAllPoints()
+        f[side] = b
+    end
+    f.Alliance:SetPoint("TOPLEFT"); f.Alliance:SetPoint("BOTTOMLEFT")
+    f.Horde:SetPoint("TOPRIGHT"); f.Horde:SetPoint("BOTTOMRIGHT")
+    if f.Horde.SetReverseFill then f.Horde:SetReverseFill(true) end
+    local top = CreateFrame("Frame", nil, f)
+    top:SetAllPoints()
+    top:SetFrameLevel(f:GetFrameLevel() + 3)
+    local function text(point, x)
+        local t = top:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        t:SetPoint(point, x, 0)
+        return t
+    end
+    f.left, f.mid, f.right = text("LEFT", 5), text("CENTER", 0), text("RIGHT", -5)
+    f:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:SetText("Arathi Basin score")
+        GameTooltip:AddLine("b = bases held", 0.9, 0.9, 0.9)
+        if self.approx then GameTooltip:AddLine("~ estimated from the bases held since the match began", 0.9, 0.9, 0.9) end
+        GameTooltip:Show()
+    end)
+    f:SetScript("OnLeave", GameTooltip_Hide)
+    return f
+end
+
+-- Returns the height used
+function X.DrawBoard(data, y)
+    if not data then
+        if board then board:Hide() end
+        return 0
+    end
+    board = board or MakeBoard()
+    local width = frame:GetWidth() - 10
+    board.approx = data.approx
+    board:ClearAllPoints()
+    board:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, -(y + 2))
+    board:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -5, -(y + 2))
+    board:EnableMouse(not db.clickThrough)
+    local font, fs = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", db.fontSize or 11
+    for _, side in ipairs({ "Alliance", "Horde" }) do
+        local b, e, c = board[side], data[side], COLOR[side]
+        b:SetWidth((width - 1) / 2)
+        b:SetValue(max(0, min(1, e.score / e.max)))
+        b:SetStatusBarColor(c[1], c[2], c[3], 0.65)
+        Fill(b.track, c[1] * 0.22, c[2] * 0.22, c[3] * 0.22, 1)
+    end
+    for _, t in ipairs({ board.left, board.mid, board.right }) do t:SetFont(font, fs, "OUTLINE") end
+    local mark = data.approx and "~" or ""
+    board.left:SetText(mark .. data.Alliance.score .. "  " .. data.Alliance.bases .. "b")
+    board.right:SetText(data.Horde.bases .. "b  " .. mark .. data.Horde.score)
+    if data.winner then
+        local who = (width >= 290) and (data.winner .. " wins in ") or (data.winner:sub(1, 1) .. " wins ")
+        board.mid:SetText(who .. mark .. Fmt(data.eta))
+    else
+        board.mid:SetText("")
+    end
+    board:Show()
+    return 24
+end
+
 end
 
 -- Both views use a flat dark panel with a 1px border; "classic" restores the old full-window border
@@ -2127,6 +2419,7 @@ end
 SetMini = function(on)
     on = on and true or false
     if on == db.mini then return end
+    db.combatSwitched = false      -- any switch by hand cancels the automatic switch back
     local left, top = frame:GetLeft(), frame:GetTop()
     local s = SizeStore()
     s.w = frame:GetWidth()
@@ -2148,15 +2441,22 @@ local function Refresh()
     local all = BuildList()
     local _, totals = MiniList(all)
     title:SetText(HeaderTitle(all, db.mini))
-    local list, bosses = SplitBanners(all)
+    local score = X.Board(all)
+    local shownList = all
+    if score then                      -- the board replaces the two score rows
+        shownList = {}
+        for _, e in ipairs(all) do if not e.score then shownList[#shownList + 1] = e end end
+    end
+    local list, bosses = SplitBanners(shownList)
     if db.mini then list = MiniList(list) end
     local n, now = #list, GetTime()
-    local top = HEADER_H + LayoutStrip(StripText(all, totals), Hover(), HEADER_H)
+    local top = HEADER_H + LayoutStrip(score and "" or StripText(all, totals), Hover(), HEADER_H)
+    top = top + X.DrawBoard(score, top)
     top = top + DrawBanners(bosses, top, now)
     local avail = frame:GetHeight() - top - 16
 
     local function eh(e)
-        return (e.header and HDR_H or ROW_H) + GAP
+        return (e.header and HDR_H or (X.Slim(e) and X.SlimHeight()) or ROW_H) + GAP
     end
     local function tail(i) local t = 0; for k = i, n do t = t + eh(list[k]) end; return t end
 
@@ -2165,7 +2465,7 @@ local function Refresh()
             avail = frame:GetHeight() - top - 5
         else
             -- shrink to fit the rows, up to the height the user allowed
-            local need = n > 0 and (tail(1) - GAP) or (#bosses > 0 and 0 or 16)
+            local need = n > 0 and (tail(1) - GAP) or ((#bosses > 0 or score) and 0 or 16)
             local fits = need <= db.miniFrame.h - top - 5
             local want = fits and (top + need + 5) or db.miniFrame.h
             avail = fits and need or (want - top - 16)
@@ -2200,10 +2500,11 @@ local function Refresh()
     end
     for i = shown + 1, #rows do
         rows[i].key = nil
+        X.Unhover(rows[i])
         rows[i]:Hide()
     end
 
-    if n == 0 and #bosses == 0 then
+    if n == 0 and #bosses == 0 and not score then
         if curBG and not db.bgs[curBG].enabled then
             emptyText:SetText(DEFS[curBG].name .. " timers are disabled")
         elseif curBG then
@@ -2269,6 +2570,7 @@ function DetectBG()
         if curBG and not matchOver and matchStart and GetTime() - matchStart > 120 then
             MatchEnded(nil, "left early")
         end
+        local left = curBG and not id          -- we just left a battleground
         curBG = id
         wipe(timers)
         wipe(finished)
@@ -2321,6 +2623,7 @@ function DetectBG()
             print("|cff55ccffBG Timers:|r tracking " .. DEFS[id].name)
         end
         if id and db.autoShow then frame:Show() end
+        if left and db.autoHide then frame:Hide() end
     end
 end
 
@@ -2507,6 +2810,10 @@ local function BuildConfig()
         function(v) db.showMinimap = v; mm:SetShown(v) end)
     Check("Auto-show window when entering a battleground", function() return db.autoShow end,
         function(v) db.autoShow = v end)
+    Check("Hide window when leaving a battleground", function() return db.autoHide end,
+        function(v) db.autoHide = v end)
+    Check("Switch to mini view while in combat (battlegrounds)", function() return db.combatMini end,
+        function(v) db.combatMini = v end)
     Check("Lock window position (resizing still works)", function() return db.locked end,
         function(v) db.locked = v end)
     Check("Click-through (mouse ignores the window; /bgt lock)", function() return db.clickThrough end,
@@ -2548,6 +2855,9 @@ local function BuildConfig()
     Check("Detailed rows (taller, with a status line under each bar)",
         function() return db.layout == "detailed" end,
         function(v) db.layout = v and "detailed" or "compact"; ApplyAppearance() end)
+    Check("Slim rows for held objectives (full view)",
+        function() return db.slim end,
+        function(v) db.slim = v end)
     Check("Classic border on the full window",
         function() return db.classic end,
         function(v) db.classic = v; ApplyAppearance() end)
@@ -2866,6 +3176,8 @@ ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
 ev:RegisterEvent("PLAYER_ENTERING_WORLD")
 ev:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+ev:RegisterEvent("PLAYER_REGEN_DISABLED")    -- combat starts
+ev:RegisterEvent("PLAYER_REGEN_ENABLED")     -- combat ends
 -- Only channels that players cannot write to. Player-typed channels (raid warning,
 -- raid, say, ...) must never be parsed, or anyone could fake a capture timer by
 -- typing a message that looks like one.
@@ -2888,6 +3200,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
     if event == "ADDON_LOADED" then
         if arg1 ~= ADDON then return end
         InitDB()
+        if db.combatSwitched then db.mini, db.combatSwitched = false, false end   -- reloaded mid-fight
         local f = db.frame
         local s = db.mini and db.miniFrame or f
         frame:SetSize(s.w, s.h)
@@ -2909,6 +3222,13 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
         OnBGMessage(arg1, nil, arg2 or "")
     elseif event == "CHAT_MSG_BG_SYSTEM_NEUTRAL" then
         OnBGMessage(arg1, nil)
+    elseif event == "PLAYER_REGEN_DISABLED" then
+        if db and db.combatMini and curBG and not db.mini then
+            SetMini(true)
+            db.combatSwitched = true
+        end
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if db and db.combatSwitched then SetMini(false) end
     elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
         OnCombatLog()
     end   -- any other event is ignored on purpose
