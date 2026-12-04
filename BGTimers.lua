@@ -1,0 +1,2590 @@
+------------------------------------------------------------
+-- BG Timers  (WoW Classic Era / "Forever" client)
+-- Small resizable window with battleground timers.
+-- Slash: /bgt  /bgtimers
+------------------------------------------------------------
+local ADDON = "BGTimers"
+local floor, ceil, max, min = math.floor, math.ceil, math.max, math.min
+
+local db            -- saved variables
+local curBG         -- "wsg" | "ab" | "av" | nil
+local forcedBG      -- set by /bgt bg <id> for testing
+local timers = {}   -- event-driven timers, keyed by unique key
+local dismissed = {} -- virtual timers (match time / limit) the user cleared
+local abOwner = {}   -- Arathi Basin: base -> "Alliance"/"Horde"
+local avOwner = {}   -- Alterac Valley: graveyard -> last known owner
+local nextSync = 0     -- next time to read the map markers
+local learnQ = {}      -- chat-confirmed states waiting to teach us what a map icon means
+local seenState = {}   -- last map state seen for each objective (to notice changes while we are here)
+local enteredAt = 0   -- GetTime() when we entered the battleground
+local matchStart       -- GetTime() when we saw the match actually start (nil if we did not)
+local prepSeen = false -- we saw the player's "Preparation" buff (the start countdown)
+local lastScan = 0     -- last time the buffs were scanned for it
+local reported, reportedN = {}, 0   -- unreadable messages already shown to the user
+local wsgScore = { Alliance = 0, Horde = 0 }
+local bossYellAt, bossLive = {}, {}  -- Alterac Valley boss tracking (see BossYelled / BossActivity)
+local ev            -- event frame, created near the bottom of the file
+local DetectBG      -- forward declaration, defined below
+local UpdateGlow, ApplyAppearance   -- defined further down
+local startSrc = "none"              -- how we learned the match start (for /bgt status)
+local stats = { ours = 0, theirs = 0 }   -- objectives/flags taken by each side this match
+local matchOver = false              -- result already recorded
+local attackUntil, attackText = 0, nil   -- one of OUR objectives is under attack (minimap pulse)
+local lastAnnounce = {}
+local nextScore = 0
+local abEst = { Alliance = 0, Horde = 0 }   -- Arathi Basin: score estimated from the bases each side holds
+local tallyOn, lastTally = false, 0          -- true once we saw the match start and have tracked it since
+local scoreInfo = { Alliance = { hist = {} }, Horde = { hist = {} } }
+
+------------------------------------------------------------
+-- Icons / colors
+------------------------------------------------------------
+local ICON = {
+    clock     = "Interface\\Icons\\INV_Misc_PocketWatch_01",
+    clock2    = "Interface\\Icons\\INV_Misc_PocketWatch_02",
+    limit     = "Interface\\Icons\\Spell_Holy_BorrowedTime",
+    flagH     = "Interface\\Icons\\INV_BannerPVP_01",
+    flagA     = "Interface\\Icons\\INV_BannerPVP_02",
+    base      = "Interface\\Icons\\INV_BannerPVP_02",
+    graveyard = "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01",
+    tower     = "Interface\\Icons\\INV_Torch_Lit",
+    bunker    = "Interface\\Icons\\INV_Misc_Bomb_04",
+    boss      = "Interface\\Icons\\Ability_Warrior_Charge",
+    mine      = "Interface\\Icons\\INV_Pick_02",
+}
+
+-- A color always means exactly one thing:
+--   Alliance = blue, Horde = red. These two are used for NOTHING else.
+--   gray = nobody owns it / unknown, dark gray = destroyed,
+--   teal = match clock / start countdown, gold = match time limit.
+-- Who owns something and who is capturing it are never told apart by shade:
+-- an owned object is a solid bar in the owner's color; an object being captured
+-- shows the capturer's color filling up over a dimmed background in the CURRENT
+-- owner's color (gray if nobody owns it yet). The side's name is also written out.
+local COLOR = {
+    Alliance  = { 0.10, 0.45, 1.00 },
+    Horde     = { 0.90, 0.10, 0.10 },
+    neutral   = { 0.55, 0.55, 0.55 },
+    destroyed = { 0.20, 0.20, 0.20 },
+    panel     = { 0.18, 0.18, 0.18 },
+    clock     = { 0.15, 0.65, 0.55 },
+    limit     = { 0.85, 0.70, 0.15 },
+}
+
+local function FC(who) return COLOR[who] or COLOR.neutral end
+
+-- Optional alternate faction colors (the default stays Alliance blue / Horde red)
+local THEMES = {
+    { "Classic: blue / red",              { 0.10, 0.45, 1.00 }, { 0.90, 0.10, 0.10 } },
+    { "Colorblind-safe: blue / orange",   { 0.00, 0.45, 0.70 }, { 0.95, 0.60, 0.00 } },
+    { "Bright: sky blue / hot red",       { 0.25, 0.70, 1.00 }, { 1.00, 0.25, 0.30 } },
+}
+local function ApplyTheme(i)
+    local t = THEMES[i] or THEMES[1]
+    for k = 1, 3 do COLOR.Alliance[k] = t[2][k]; COLOR.Horde[k] = t[3][k] end
+end
+
+local function Hex(c)
+    return string.format("%02x%02x%02x", floor(c[1] * 255 + 0.5), floor(c[2] * 255 + 0.5), floor(c[3] * 255 + 0.5))
+end
+
+-- Window sections (a header is only drawn when its section has something in it)
+local SECTION_TITLE = {
+    bosses = "Bosses", graveyards = "Graveyards", bunkers = "Bunkers", towers = "Towers",
+    flags = "Flags", bases = "Bases", match = "Match", score = "Score", mines = "Mines",
+}
+local SECTION_ORDER = {
+    wsg = { "flags", "match" },
+    ab  = { "score", "bases", "match" },
+    av  = { "bosses", "graveyards", "bunkers", "towers", "mines", "match" },
+    any = { "score", "bosses", "flags", "bases", "graveyards", "bunkers", "towers", "mines", "match" },
+}
+local KIND_SECTION = { graveyard = "graveyards", bunker = "bunkers", tower = "towers", mine = "mines" }
+
+------------------------------------------------------------
+-- Battleground / timer definitions
+-- duration is in seconds and editable in settings where editable = true
+------------------------------------------------------------
+local function CommonTimers()
+    return {
+        { id = "battleStart", name = "Battle start countdown", icon = ICON.clock },
+        { id = "matchTime",   name = "Match elapsed time",     icon = ICON.clock2 },
+        { id = "timeLimit",   name = "Time left until match limit (0 = off)", icon = ICON.limit,
+          duration = 0, editable = true },
+    }
+end
+
+local function Join(a, b)
+    for _, v in ipairs(b) do a[#a + 1] = v end
+    return a
+end
+
+local DEFS = {
+    wsg = {
+        name = "Warsong Gulch",
+        timers = Join({
+            { id = "flagCarrier", name = "Flag carrier (who has the flag)", icon = ICON.flagA },
+            { id = "flagReturn",  name = "Dropped flag auto-return",        icon = ICON.flagA, duration = 60, editable = true },
+            { id = "flagRespawn", name = "Flag respawn after capture",      icon = ICON.flagH, duration = 23, editable = true },
+            { id = "score",       name = "Capture score",                   icon = ICON.flagA },
+        }, CommonTimers()),
+    },
+    ab = {
+        name = "Arathi Basin",
+        timers = Join({
+            { id = "baseCapture", name = "Contested base capture countdown", icon = ICON.base, duration = 60, editable = true },
+            { id = "baseTaken",   name = "Base captured highlight (seconds)",   icon = ICON.base, duration = 10, editable = true },
+            { id = "baseStatus",  name = "Owned-base rows",           icon = ICON.base },
+            { id = "baseSummary", name = "Bases-held counts (in header)",               icon = ICON.base },
+            { id = "scoreBoard",  name = "Team resources + win projection",     icon = ICON.flagA },
+        }, CommonTimers()),
+    },
+    av = {
+        name = "Alterac Valley",
+        timers = Join({
+            { id = "graveyard", name = "Graveyard capture countdown", icon = ICON.graveyard, duration = 300, editable = true },
+            { id = "tower",     name = "Tower burn countdown",        icon = ICON.tower,     duration = 300, editable = true },
+            { id = "bunker",    name = "Bunker burn countdown",       icon = ICON.bunker,    duration = 300, editable = true },
+            { id = "avTaken",   name = "Captured/destroyed highlight (seconds)", icon = ICON.graveyard, duration = 10, editable = true },
+            { id = "avStatus",  name = "Captured/destroyed rows", icon = ICON.graveyard },
+            { id = "avBoss",    name = "Boss row stays after last combat (sec)",  icon = ICON.boss, duration = 60, editable = true },
+            { id = "mine",      name = "Mine ownership rows",         icon = ICON.mine },
+        }, CommonTimers()),
+    },
+}
+local ORDER = { "wsg", "ab", "av" }
+
+local NAME2ID = {}
+for id, d in pairs(DEFS) do
+    d.byId = {}
+    for _, t in ipairs(d.timers) do d.byId[t.id] = t end
+    NAME2ID[d.name] = id
+end
+
+------------------------------------------------------------
+-- Saved variables
+------------------------------------------------------------
+local function InitDB()
+    BGTimersDB = BGTimersDB or {}
+    db = BGTimersDB
+    if db.showMinimap == nil then db.showMinimap = true end
+    if db.autoShow == nil then db.autoShow = true end
+    if db.locked == nil then db.locked = false end
+    if db.shown == nil then db.shown = true end
+    if not db.soundV2 then db.sound = true; db.soundV2 = true end  -- sounds on by default
+    if db.warn == nil then db.warn = true end
+    db.alpha = db.alpha or 0.85
+    db.log = db.log or {}
+    db.history = db.history or {}
+    db.sounds = db.sounds or {}
+    db.layout = db.layout or "compact"
+    db.scale = db.scale or 1
+    db.fontSize = db.fontSize or 11
+    db.texture = db.texture or 1
+    db.theme = db.theme or 1
+    if db.banner == nil then db.banner = true end
+    if db.announce == nil then db.announce = false end
+    if db.clickThrough == nil then db.clickThrough = false end
+    db.minimapAngle = db.minimapAngle or 215
+    db.frame = db.frame or { point = "CENTER", relPoint = "CENTER", x = 0, y = 0, w = 290, h = 260 }
+    db.bgs = db.bgs or {}
+    for _, id in ipairs(ORDER) do
+        db.bgs[id] = db.bgs[id] or {}
+        if db.bgs[id].enabled == nil then db.bgs[id].enabled = true end
+        db.bgs[id].timers = db.bgs[id].timers or {}
+    end
+    -- Alterac Valley captures take 300 seconds: drop an old saved 240 so the new default applies
+    if not db.avCap300 then
+        db.avCap300 = true
+        local av = db.bgs.av and db.bgs.av.timers
+        for _, tid in ipairs({ "graveyard", "tower", "bunker" }) do
+            if av and av[tid] and av[tid].duration == 240 then av[tid].duration = nil end
+        end
+    end
+end
+
+local function GetCfg(bg, tid)
+    local c = db.bgs[bg].timers[tid]
+    if not c then
+        c = {}
+        db.bgs[bg].timers[tid] = c
+    end
+    if c.enabled == nil then c.enabled = true end
+    return c
+end
+
+local function GetDuration(bg, tid)
+    local c = GetCfg(bg, tid)
+    return c.duration or DEFS[bg].byId[tid].duration or 0
+end
+
+------------------------------------------------------------
+-- Timer management
+------------------------------------------------------------
+local function AddTimer(tid, key, label, icon, duration, color, opts)
+    if not curBG or not db.bgs[curBG].enabled then return end
+    if not DEFS[curBG].byId[tid] then return end
+    if not GetCfg(curBG, tid).enabled then return end
+    local t = {
+        key = key, label = label, icon = icon,
+        start = GetTime(), duration = duration or GetDuration(curBG, tid),
+        color = color or COLOR.neutral,
+    }
+    if opts then for k, v in pairs(opts) do t[k] = v end end
+    timers[key] = t
+end
+
+local function ClearTimer(key)
+    timers[key] = nil
+end
+
+-- Clears countdowns, notices and flag-carrier rows. It deliberately leaves the
+-- match clock, score/summary rows and the owned/enemy-held status rows alone:
+-- those only come back when something changes, so wiping them would lose them
+-- for the rest of the match. Use a row's own x to remove one of those.
+local function ClearAll()
+    for key, t in pairs(timers) do
+        if not t.static then timers[key] = nil end
+    end
+end
+
+------------------------------------------------------------
+-- Chat message parsing
+------------------------------------------------------------
+local function Capitalize(s)
+    return s:sub(1, 1):upper() .. s:sub(2)
+end
+
+local AB_BASES = { "Farm", "Blacksmith", "Lumber Mill", "Gold Mine", "Stables" }
+
+local AV_OBJ = {
+    { "Stormpike Aid Station", "graveyard" }, { "Stormpike Graveyard", "graveyard" },
+    { "Stonehearth Graveyard", "graveyard" }, { "Snowfall Graveyard", "graveyard" },
+    { "Iceblood Graveyard", "graveyard" },    { "Frostwolf Graveyard", "graveyard" },
+    { "Frostwolf Relief Hut", "graveyard" },
+    { "Dun Baldar North Bunker", "bunker" },  { "Dun Baldar South Bunker", "bunker" },
+    { "Icewing Bunker", "bunker" },           { "Stonehearth Bunker", "bunker" },
+    { "Iceblood Tower", "tower" },            { "Tower Point", "tower" },
+    { "East Frostwolf Tower", "tower" },      { "West Frostwolf Tower", "tower" },
+    { "Irondeep Mine", "mine" },              { "Coldtooth Mine", "mine" },
+}
+
+local AV_BOSS = {
+    ["Vanndar Stormpike"] = "Alliance",
+    ["Captain Balinda Stonehearth"] = "Alliance",
+    ["Drek'Thar"] = "Horde",
+    ["Captain Galvangar"] = "Horde",
+}
+
+-- Fixed positions so rows never jump around inside their section
+local BASE_ORDER, AV_ORDER = {}, {}
+for i, b in ipairs(AB_BASES) do BASE_ORDER[b] = i end
+for i, o in ipairs(AV_OBJ) do AV_ORDER[o[1]] = i end
+local BOSS_ORDER = {
+    ["Vanndar Stormpike"] = 1, ["Captain Balinda Stonehearth"] = 2,
+    ["Drek'Thar"] = 3, ["Captain Galvangar"] = 4,
+}
+
+local function WhoActed(m, eventFaction)
+    if eventFaction then return eventFaction end
+    local a, h = m:find("alliance"), m:find("horde")
+    if a and (not h or a < h) then return "Alliance" end
+    if h then return "Horde" end
+    return nil
+end
+
+-- Fallback sound ids tried (in order) if the chosen sound does not play
+local SOUNDS = {
+    capture = { 878, 8959 }, flag = { 3175, 8959 }, boss = { 8959 },
+    warn = { 12867, 8960 }, attack = { 8959 },
+}
+-- Choosable alert sounds (Settings cycles through these)
+local SOUND_PRESETS = {
+    { "Quest list complete", 878 }, { "Level up", 888 }, { "Map ping", 3175 },
+    { "Raid warning", 8959 }, { "Ready check", 8960 }, { "Alarm clock", 12867 },
+}
+local SOUND_DEFAULT = { capture = 1, flag = 3, boss = 4, warn = 6, attack = 4 }
+local SOUND_KINDS = { "capture", "flag", "boss", "warn", "attack" }
+local SOUND_LABEL = {
+    capture = "Captured / destroyed", flag = "Flag picked up", boss = "Boss engaged",
+    warn = "10-second warning", attack = "Your objective attacked",
+}
+
+local function Alert(kind)
+    if not db.sound then return end
+    kind = kind or "capture"
+    local pick = db.sounds and db.sounds[kind]
+    if pick == nil then pick = SOUND_DEFAULT[kind] end
+    if pick == 0 then return end
+    local ids = {}
+    if pick and SOUND_PRESETS[pick] then ids[1] = SOUND_PRESETS[pick][2] end
+    for _, id in ipairs(SOUNDS[kind] or SOUNDS.capture) do ids[#ids + 1] = id end
+    for _, id in ipairs(ids) do
+        local ok, willPlay = pcall(PlaySound, id)
+        if ok and willPlay then return end
+    end
+end
+
+-- Briefly highlight a row after something happened to it
+local function Flash(key, tid)
+    local t = timers[key]
+    if t and GetCfg(curBG, tid).enabled then
+        t.flashUntil = GetTime() + GetDuration(curBG, tid)
+    end
+end
+
+-- The single row for an object it is owned by `who`: a solid bar in that side's color
+local function OwnedRow(tid, key, label, icon, who, section, order)
+    ClearTimer(key)
+    AddTimer(tid, key, label, icon, 0, FC(who),
+        { static = true, owner = who, text = who and who:upper() or "HELD", section = section, order = order })
+end
+
+-- Tell the user (once per message, max 6 per battleground) about a battleground message that
+-- mentions something we track but that we could not interpret, so a missing timer can be fixed.
+local function Unhandled(msg)
+    if reported[msg] or reportedN >= 6 then return end
+    reported[msg] = true
+    reportedN = reportedN + 1
+    print("|cff55ccffBG Timers:|r couldn't read this message (send it to Claude if a timer is missing): " .. msg)
+end
+
+-- Whichever faction the text names first ("The Alliance has assaulted ...")
+local function FirstFaction(m)
+    local a, h = m:find("alliance"), m:find("horde")
+    if a and (not h or a < h) then return "Alliance" end
+    if h then return "Horde" end
+    return nil
+end
+
+
+------------------------------------------------------------
+-- Alerts, match history, message log, scores
+------------------------------------------------------------
+local function Fmt(s)
+    s = ceil(s)
+    return string.format("%d:%02d", floor(s / 60), s % 60)
+end
+
+local function MySide()
+    local f = UnitFactionGroup and UnitFactionGroup("player")
+    if f == "Alliance" or f == "Horde" then return f end
+    return nil
+end
+
+local function Col(who)
+    if not who then return "?" end
+    return string.format("|cff%s%s|r", Hex(FC(who)), who)
+end
+
+-- Record how/when we learned the match started (first source wins)
+local function SetStart(src)
+    if matchStart then return end
+    matchStart = GetTime()
+    startSrc = src
+    if curBG == "ab" then abEst.Alliance, abEst.Horde, tallyOn, lastTally = 0, 0, true, matchStart end
+end
+
+-- Raw battleground messages, saved so /bgt log can show what the client really sends
+local function LogLine(text)
+    if not db then return end
+    local L = db.log
+    L[#L + 1] = text
+    while #L > 400 do table.remove(L, 1) end
+end
+local function LogMsg(event, text, sender)
+    local el = GetTime() - enteredAt
+    LogLine(string.format("[%d:%02d] %s | %s | %s", floor(el / 60), floor(el % 60),
+        (event:gsub("^CHAT_MSG_", "")), tostring(sender or ""), tostring(text)))
+end
+
+-- On-screen banner (+ sound, minimap pulse and optional battleground chat for attacks on us)
+local function Notify(text, who, soundKind)
+    if not db then return end
+    local c = FC(who)
+    if db.banner and UIErrorsFrame and UIErrorsFrame.AddMessage then
+        UIErrorsFrame:AddMessage(text, c[1], c[2], c[3], 1, 4)
+    end
+    if soundKind then
+        Alert(soundKind)
+        attackUntil, attackText = GetTime() + 25, text
+        if db.announce and SendChatMessage and
+           (not lastAnnounce[text] or GetTime() - lastAnnounce[text] > 15) then
+            lastAnnounce[text] = GetTime()
+            if not pcall(SendChatMessage, text, "INSTANCE_CHAT") then
+                pcall(SendChatMessage, text, "BATTLEGROUND")
+            end
+        end
+    end
+end
+
+local function CountCapture(who)
+    if not who then return end
+    if who == MySide() then stats.ours = stats.ours + 1 else stats.theirs = stats.theirs + 1 end
+end
+
+-- Save the finished match to the history
+local function MatchEnded(winner, how)
+    if matchOver or not curBG or not db then return end
+    matchOver = true
+    local now = GetTime()
+    local dur = floor(matchStart and (now - matchStart) or (now - enteredAt))
+    local me = MySide()
+    local res = "unknown"
+    if winner and me then res = (winner == me) and "win" or "loss" end
+    db.history = db.history or {}
+    db.history[#db.history + 1] = {
+        bg = curBG, result = res, winner = winner, duration = dur, how = how,
+        ours = stats.ours, theirs = stats.theirs, date = (time and time()) or 0,
+    }
+    while #db.history > 100 do table.remove(db.history, 1) end
+    print(string.format("|cff55ccffBG Timers:|r %s - %s, %s (/bgt history)", DEFS[curBG].name,
+        res == "win" and "Victory" or (res == "loss" and "Defeat" or "match ended"), Fmt(dur)))
+end
+
+-- Team scores come from the game's score display: classic "world states" and/or UI widgets.
+local WIDGET_GETTERS = {
+    "GetIconAndTextWidgetVisualizationInfo", "GetDoubleStatusBarWidgetVisualizationInfo",
+    "GetTextWithStateWidgetVisualizationInfo", "GetStatusBarWidgetVisualizationInfo",
+    "GetCaptureBarWidgetVisualizationInfo", "GetTextureAndTextRowVisualizationInfo",
+}
+local function CollectStrings()
+    local S = {}
+    if GetNumWorldStateUI and GetWorldStateUIInfo then
+        for i = 1, (GetNumWorldStateUI() or 0) do
+            local r = { pcall(GetWorldStateUIInfo, i) }
+            if r[1] then
+                local parts = {}
+                for k = 2, #r do
+                    if type(r[k]) == "string" and r[k] ~= "" then parts[#parts + 1] = r[k] end
+                end
+                if #parts > 0 then S[#S + 1] = table.concat(parts, " ") end
+            end
+        end
+    end
+    local W = C_UIWidgetManager
+    if W and W.GetAllWidgetsBySetID then
+        for _, setGetter in ipairs({ "GetTopCenterWidgetSetID", "GetBelowMinimapWidgetSetID" }) do
+            local getSet = W[setGetter]
+            local ok, setID = false, nil
+            if getSet then ok, setID = pcall(getSet) end
+            local ok2, widgets = false, nil
+            if ok and setID then ok2, widgets = pcall(W.GetAllWidgetsBySetID, setID) end
+            if ok2 and type(widgets) == "table" then
+                for _, w in ipairs(widgets) do
+                    local id = (type(w) == "table") and w.widgetID or w
+                    for _, getter in ipairs(WIDGET_GETTERS) do
+                        local fn = W[getter]
+                        if fn then
+                            local ok3, info = pcall(fn, id)
+                            if ok3 and type(info) == "table" then
+                                local keys = {}
+                                for k, v in pairs(info) do
+                                    if type(v) == "string" and v ~= "" then keys[#keys + 1] = k end
+                                end
+                                table.sort(keys)
+                                local parts = {}
+                                for _, k in ipairs(keys) do parts[#parts + 1] = info[k] end
+                                if #parts > 0 then S[#S + 1] = table.concat(parts, " ") end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return S
+end
+
+-- Arathi Basin keeps the team scores in a two-sided status bar at the top of the screen.
+-- Returns left value, right value, maximum (or nil when the bar is not there).
+local function ReadScoreBar()
+    local W = C_UIWidgetManager
+    if not (W and W.GetTopCenterWidgetSetID and W.GetAllWidgetsBySetID and W.GetDoubleStatusBarWidgetVisualizationInfo) then return end
+    local ok, setID = pcall(W.GetTopCenterWidgetSetID)
+    if not ok or not setID then return end
+    local ok2, widgets = pcall(W.GetAllWidgetsBySetID, setID)
+    if not ok2 or type(widgets) ~= "table" then return end
+    for _, w in ipairs(widgets) do
+        local id = (type(w) == "table") and w.widgetID or w
+        local ok3, info = pcall(W.GetDoubleStatusBarWidgetVisualizationInfo, id)
+        if ok3 and type(info) == "table" and type(info.leftBarValue) == "number" and type(info.rightBarValue) == "number"
+            and (info.leftBarMax or 0) > 0 then
+            return info.leftBarValue, info.rightBarValue, info.leftBarMax
+        end
+    end
+end
+
+local function ParseScores(S)
+    local res = { Alliance = {}, Horde = {} }
+    local sides = { "Alliance", "Horde" }
+    local nb, nr, nf = 0, 0, 0
+    for _, str in ipairs(S) do
+        local l = str:lower()
+        local a, h = l:find("alliance"), l:find("horde")
+        local function who(i)
+            if a and not h then return "Alliance" elseif h and not a then return "Horde" end
+            return sides[i]
+        end
+        for b, r, mx in str:gmatch("[Bb]ases:%s*(%d+)%s+[Rr]esources:%s*(%d+)%s*/%s*(%d+)") do
+            nb = nb + 1
+            local w = who(nb)
+            if w then res[w].bases, res[w].res, res[w].max = tonumber(b), tonumber(r), tonumber(mx) end
+        end
+        for r in str:gmatch("[Rr]einforcements:%s*(%d+)") do
+            nr = nr + 1
+            local w = who(nr)
+            if w then res[w].reinf = tonumber(r) end
+        end
+        if l:find("flag") then
+            local c, m2 = str:match("(%d+)%s*/%s*(%d+)")
+            if c then
+                nf = nf + 1
+                local w = who(nf)
+                if w then res[w].flags, res[w].flagMax = tonumber(c), tonumber(m2) end
+            end
+        end
+    end
+    return res
+end
+
+-- Arathi Basin scoring (10 points every 12 / 9 / 6 / 3 seconds for 1-4 bases, 30 per second for 5)
+local AB_WIN = 2000
+local AB_RATE = { [0] = 0, 10 / 12, 10 / 9, 10 / 6, 10 / 3, 30 }
+
+-- Bases each side is earning from. A base being captured still pays its previous owner.
+local function CountBases()
+    local c = { Alliance = 0, Horde = 0 }
+    for key, t in pairs(timers) do
+        if key:sub(1, 2) == "b:" and t.owner and c[t.owner] and not t.destroyed and (t.static or t.capturer) then
+            c[t.owner] = c[t.owner] + 1
+        end
+    end
+    return c
+end
+
+-- Add up points as time passes, from the start of the match (only when we saw it start)
+local function TallyScores(now)
+    local dt = now - lastTally
+    lastTally = now
+    if curBG ~= "ab" or not tallyOn or matchOver or dt <= 0 or dt > 5 then return end
+    local c = CountBases()
+    for _, side in ipairs({ "Alliance", "Horde" }) do
+        abEst[side] = min(AB_WIN, abEst[side] + (AB_RATE[min(c[side], 5)] or 0) * dt)
+    end
+end
+
+local function UpdateScores(now)
+    local p = ParseScores(CollectStrings())
+    if curBG == "ab" then
+        local l, r, mx = ReadScoreBar()
+        if l then
+            -- left side is the Alliance unless the player flipped it with /bgt score flip
+            local a, h = l, r
+            if db.barFlip then a, h = r, l end
+            p.Alliance.res, p.Alliance.max, p.Horde.res, p.Horde.max = a, mx, h, mx
+            local c = CountBases()
+            p.Alliance.bases, p.Horde.bases = c.Alliance, c.Horde
+        end
+    end
+    for _, side in ipairs({ "Alliance", "Horde" }) do
+        local si, ps = scoreInfo[side], p[side]
+        if ps.res then
+            si.bases, si.max = ps.bases, ps.max
+            local h = si.hist
+            if si.res ~= ps.res or #h == 0 or now - h[#h][1] >= 10 then
+                h[#h + 1] = { now, ps.res }
+            end
+            si.res = ps.res
+            while #h > 1 and now - h[1][1] > 90 do table.remove(h, 1) end
+            si.eta = nil
+            if #h > 1 and now - h[1][1] >= 15 and si.max then
+                local rate = (si.res - h[1][2]) / (now - h[1][1])
+                if rate > 0.0001 then si.eta = max(0, (si.max - si.res) / rate) end
+            end
+            if curBG == "ab" and ps.bases then
+                -- real points, projected at the rate the bases held right now earn
+                local rate = AB_RATE[min(ps.bases, 5)] or 0
+                if rate > 0 then si.eta = max(0, (si.max - si.res) / rate) end
+            end
+        end
+        if ps.reinf then
+            si.reinf = ps.reinf
+            si.reinfMax = max(si.reinfMax or 0, ps.reinf)
+        end
+        if ps.flags then
+            si.flags = ps.flags
+            if curBG == "wsg" then wsgScore[side] = ps.flags end
+        end
+    end
+end
+
+-- Second line of a detailed row
+local function SubText(t)
+    if t.capturer then
+        return (t.owner and (Col(t.owner) .. " holds it") or "Unclaimed") .. "  >  " .. Col(t.capturer) .. " capturing"
+            .. (t.approx and "  (timed from when noticed)" or "")
+    elseif t.conflict then
+        return "In conflict - attacker unknown"
+    elseif t.destroyed then
+        return "Destroyed"
+    elseif t.static and t.owner then
+        return "Held by " .. Col(t.owner)
+    end
+    return nil
+end
+
+------------------------------------------------------------
+-- Reading the battleground map markers (late joins, missed messages)
+------------------------------------------------------------
+-- Newer clients list the battleground map's objectives as "area points of interest"
+local function ReadAreaPOIs()
+    local out = {}
+    if not (C_Map and C_Map.GetBestMapForUnit and C_AreaPoiInfo and C_AreaPoiInfo.GetAreaPOIForMap) then return out end
+    local ok, mapID = pcall(C_Map.GetBestMapForUnit, "player")
+    if not ok or not mapID then return out end
+    local ok2, ids = pcall(C_AreaPoiInfo.GetAreaPOIForMap, mapID)
+    if not ok2 or type(ids) ~= "table" then return out end
+    for _, id in ipairs(ids) do
+        local ok3, info = pcall(C_AreaPoiInfo.GetAreaPOIInfo, mapID, id)
+        if ok3 and type(info) == "table" and type(info.name) == "string" then
+            out[#out + 1] = {
+                i = id, name = info.name,
+                desc = (type(info.description) == "string") and info.description or "",
+                tex = info.textureIndex or info.atlasName,
+            }
+        end
+    end
+    return out
+end
+
+local function ReadLandmarks()
+    local out = {}
+    if GetNumMapLandmarks and GetMapLandmarkInfo then
+        if SetMapToCurrentZone and not (WorldMapFrame and WorldMapFrame:IsShown()) then pcall(SetMapToCurrentZone) end
+        local n = GetNumMapLandmarks() or 0
+        for i = 1, n do
+            local ok, name, desc, tex = pcall(GetMapLandmarkInfo, i)
+            if ok and type(name) == "string" then
+                out[#out + 1] = { i = i, name = name, desc = (type(desc) == "string") and desc or "", tex = tex }
+            end
+        end
+    end
+    if #out == 0 then out = ReadAreaPOIs() end
+    return out
+end
+
+local function MatchObj(names, text)
+    local l = text:lower()
+    for _, o in ipairs(names) do
+        if l:find(o:lower(), 1, true) then return o end
+    end
+end
+
+-- state: "owned" / "contested" / "destroyed" (+ the faction it belongs to), or nil if unknown.
+-- Uses words in the marker's name/description first, then what we learned an icon number means.
+-- What the map icon numbers mean on the Forever client (seen in /bgt probe output).
+-- For "In Conflict" objectives the icon names the side that is attacking.
+local ICON_MEANING = {
+    ["graveyard:4"]  = { "contested", "Alliance" }, ["graveyard:14"] = { "contested", "Horde" },
+    ["graveyard:15"] = { "owned", "Alliance" },     ["graveyard:13"] = { "owned", "Horde" },
+    ["bunker:12"]    = { "contested", "Horde" },
+    ["tower:9"]      = { "contested", "Alliance" },
+    ["mine:3"]       = { "owned", "Alliance" },     ["mine:2"]       = { "owned", "Horde" },
+}
+
+local function Classify(bgid, kind, lm)
+    local t = (lm.name .. " " .. lm.desc):lower()
+    if t:find("destroyed") or t:find("burned") then return "destroyed", nil end
+    local conflict = t:find("conflict") or t:find("contest") or t:find("attack")
+        or t:find("assault") or t:find("captur")
+    if t:find("alliance") or t:find("horde") then
+        local who = FirstFaction(t)
+        if conflict then return "contested", who end
+        return "owned", who
+    end
+    local key = lm.tex and (kind .. ":" .. tostring(lm.tex))
+    local L = db and db.learned and db.learned[bgid]
+    local e = L and key and L[key]          -- confirmed by chat messages this client has seen
+    if e then return e.state, e.owner end
+    local d = bgid == "av" and key and ICON_MEANING[key]
+    if d and (d[1] == "contested") == (conflict and true or false) then return d[1], d[2] end
+    if conflict then return "contested", nil end
+    return nil
+end
+
+-- A chat message just told us the true state of an objective; remember what its icon looks like.
+local function Learn(obj, kind, state, owner)
+    if not curBG then return end
+    learnQ[#learnQ + 1] = { at = GetTime() + 2, bg = curBG, obj = obj, kind = kind, state = state, owner = owner }
+end
+
+local AV_NAMES, AV_TARGET, AB_TARGET = {}, {}, {}
+for _, o in ipairs(AV_OBJ) do
+    AV_NAMES[#AV_NAMES + 1] = o[1]
+    AV_TARGET[o[1]] = { kind = o[2], key = "o:" .. o[1], section = KIND_SECTION[o[2]], order = AV_ORDER[o[1]], icon = ICON[o[2]] }
+end
+for _, b in ipairs(AB_BASES) do
+    AB_TARGET[b] = { kind = "base", key = "b:" .. b, section = "bases", order = BASE_ORDER[b], icon = ICON.base }
+end
+
+local function SyncLandmarks()
+    if curBG ~= "av" and curBG ~= "ab" then return end
+    local names, targets = {}, (curBG == "av") and AV_TARGET or AB_TARGET
+    for o in pairs(targets) do names[#names + 1] = o end
+    local hits, nh = {}, 0
+    for _, lm in ipairs(ReadLandmarks()) do
+        local o = MatchObj(names, lm.name)
+        if o and not hits[o] then hits[o] = lm; nh = nh + 1 end
+    end
+    if nh < 2 then return end      -- wrong map or nothing loaded yet
+
+    -- teach: icon numbers confirmed by chat messages
+    local now = GetTime()
+    for i = #learnQ, 1, -1 do
+        local q = learnQ[i]
+        if q.bg ~= curBG then
+            table.remove(learnQ, i)
+        elseif now >= q.at then
+            table.remove(learnQ, i)
+            local lm = hits[q.obj]
+            if lm and lm.tex and q.state then
+                db.learned = db.learned or {}
+                db.learned[q.bg] = db.learned[q.bg] or {}
+                db.learned[q.bg][q.kind .. ":" .. tostring(lm.tex)] = { state = q.state, owner = q.owner }
+            end
+        end
+    end
+
+    -- apply: fix anything the chat messages did not tell us
+    for obj, lm in pairs(hits) do
+        local tg = targets[obj]
+        local state, who = Classify(curBG, tg.kind, lm)
+        local row = timers[tg.key]
+        local prevState = seenState[obj]
+        if state then seenState[obj] = state end
+        if state == "destroyed" then
+            if curBG == "av" and not (row and row.destroyed) then
+                AddTimer("avStatus", tg.key, obj, tg.icon, 0, COLOR.destroyed,
+                    { static = true, destroyed = true, text = "DESTROYED", section = tg.section, order = tg.order })
+            end
+        elseif state == "owned" and who then
+            local replace = (not row)
+                or (row.static and not row.destroyed and row.owner ~= who)
+                or row.conflict
+                or (row.fillUp and row.capturer == who)
+            if replace then
+                if curBG == "av" then
+                    avOwner[obj] = who
+                    OwnedRow("avStatus", tg.key, obj, tg.icon, who, tg.section, tg.order)
+                else
+                    abOwner[obj] = who
+                    OwnedRow("baseStatus", tg.key, obj, tg.icon, who, tg.section, tg.order)
+                end
+            end
+        elseif state == "contested" then
+            -- a real countdown from a chat message is better than anything we can guess
+            local keep = row and (row.destroyed or (row.fillUp and not row.conflict))
+            if not keep then
+                local owner
+                if row and (row.static or row.conflict) then
+                    owner = row.owner
+                elseif not row and curBG == "av" then
+                    if tg.kind == "bunker" then owner = "Alliance" elseif tg.kind == "tower" then owner = "Horde" end
+                end
+                local attacker = who or (owner and ((owner == "Alliance") and "Horde" or "Alliance")) or nil
+                if attacker == owner then owner = nil end
+                local tid = (curBG == "av") and tg.kind or "baseCapture"
+                local verb = (curBG == "av" and (tg.kind == "bunker" or tg.kind == "tower")) and " attacking" or " capturing"
+                local label = obj .. (attacker and (" - " .. attacker .. verb) or " - in conflict")
+                if curBG == "ab" then abOwner[obj] = nil end
+                -- it was not in conflict a moment ago and we were here to see it begin
+                local began = prevState ~= nil and prevState ~= "contested" and prevState ~= "destroyed"
+                if began then
+                    AddTimer(tid, tg.key, label, tg.icon, nil, FC(attacker),
+                        { section = tg.section, order = tg.order, owner = owner, capturer = attacker,
+                          fillUp = true, approx = true })
+                elseif not (row and row.conflict and row.capturer == attacker and row.owner == owner) then
+                    AddTimer(tid, tg.key, label, tg.icon, 0, FC(attacker),
+                        { up = true, conflict = true, text = "IN CONFLICT", owner = owner, capturer = attacker,
+                          section = tg.section, order = tg.order })
+                end
+            end
+        end
+    end
+end
+
+-- "2 minutes", "30 seconds", "1 minute and 30 seconds" -> total seconds (nil if none found)
+local NUMWORD = { a = 1, one = 1, two = 2, three = 3, four = 4, five = 5 }
+local function ParseSeconds(m)
+    local function words(w, u) if NUMWORD[w] then return NUMWORD[w] .. " " .. u end end
+    m = m:gsub("%f[%a](%a+)%s+(minutes?)", words):gsub("%f[%a](%a+)%s+(seconds?)", words)
+    local total, found = 0, false
+    for n, unit in m:gmatch("(%d+)%s*(%a+)") do
+        local u = unit:sub(1, 3)
+        if u == "min" then
+            total, found = total + tonumber(n) * 60, true
+        elseif u == "sec" then
+            total, found = total + tonumber(n), true
+        end
+    end
+    return found and total or nil
+end
+
+-- Alterac Valley bosses. A boss yell is taken as the boss being engaged (the combat log
+-- only sees fights near the player). Combat seen later keeps the row alive.
+-- Boss rows are colored by the boss's own side.
+local function BossActivity(name)
+    local now = GetTime()
+    local last = bossLive[name]
+    bossLive[name] = now
+    local key = "boss:" .. name
+    local stay = GetDuration("av", "avBoss")
+    if last and now - last < 30 then          -- same fight, already announced
+        local t = timers[key]
+        if t and t.engaged then t.expireAt = now + stay end
+        return
+    end
+    ClearTimer(key)
+    AddTimer("avBoss", key, name .. " ENGAGED", ICON.boss, 0, FC(AV_BOSS[name]), {
+        up = true, engaged = true, owner = AV_BOSS[name], section = "bosses", order = BOSS_ORDER[name],
+        expireAt = now + stay, flashUntil = now + 10,
+    })
+    Alert("boss")
+end
+
+local function BossYelled(name)
+    local now = GetTime()
+    local lastYell = bossYellAt[name]
+    bossYellAt[name] = now
+    if lastYell and now - lastYell < 30 then return end   -- yell chatter, ignore
+    BossActivity(name)                                    -- a yell is taken as the boss being engaged
+end
+
+-- Combat log (only registered while in Alterac Valley): a boss dealing or taking damage
+local function OnCombatLog()
+    if curBG ~= "av" or not CombatLogGetCurrentEventInfo then return end
+    local _, sub, _, _, src, _, _, _, dst = CombatLogGetCurrentEventInfo()
+    local boss = (AV_BOSS[dst] and dst) or (AV_BOSS[src] and src)
+    if boss and (sub:find("_DAMAGE$") or sub:find("_MISSED$")) then
+        BossActivity(boss)
+    end
+end
+
+local function OnBGMessage(msg, eventFaction, sender)
+    if not msg then return end
+    -- The start countdown arrives right as you zone in, sometimes before the zone
+    -- change event has told us which battleground this is, so look it up now.
+    if not curBG and db then DetectBG() end
+    if not curBG then return end
+    if sender and curBG ~= "av" then return end   -- NPC yells only matter in Alterac Valley
+    msg = msg:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    local m = msg:lower()
+
+    -- "The Alliance wins!" etc: record the result
+    if not matchOver and (m:find(" wins") or m:find("victorious")) then
+        local wf = FirstFaction(m)
+        if wf then MatchEnded(wf, "announcement") end
+    end
+
+    -- Battle start countdown (all BGs)
+    if m:find("begins? in") or m:find("starts? in") then
+        local n = ParseSeconds(m)
+        if n then
+            dismissed.matchTime = nil
+            matchStart, startSrc = nil, "none"
+            AddTimer("battleStart", "battleStart", "Battle starts", ICON.clock, n, COLOR.clock,
+                { section = "match", order = 1 })
+        else
+            Unhandled(msg)
+        end
+        return
+    end
+    if m:find("has begun") or m:find("has started") or m:find("let the battle") then
+        ClearTimer("battleStart")
+        prepSeen = false
+        SetStart("battle-begun message")
+        return
+    end
+
+    ----------------------------------------------------------
+    if curBG == "wsg" then
+        local flag
+        if m:find("alliance flag") then flag = "Alliance"
+        elseif m:find("horde flag") then flag = "Horde" end
+        if not flag then return end
+        local icon = (flag == "Alliance") and ICON.flagA or ICON.flagH
+        local carrierSide = (flag == "Alliance") and "Horde" or "Alliance"
+        local who = msg:match(" by ([^!%.]+)")
+        -- one row per flag, replaced as it goes carried -> dropped -> respawning
+        local key = "flag:" .. flag
+        local opts = { section = "flags", order = (flag == "Alliance") and 1 or 2 }
+
+        if m:find("dropped") then
+            ClearTimer(key)
+            AddTimer("flagReturn", key,
+                flag .. " flag dropped" .. (who and (" (" .. who .. ")") or ""), icon, nil,
+                FC(carrierSide), opts)
+        elseif m:find("picked up") then
+            ClearTimer(key)
+            opts.up = true
+            AddTimer("flagCarrier", key,
+                (who or "Someone") .. " (" .. carrierSide .. ") has " .. flag .. " flag", icon, 0,
+                FC(carrierSide), opts)
+            Alert("flag")
+        elseif m:find("returned") then
+            ClearTimer(key)
+        elseif m:find("captured") then
+            ClearTimer(key)
+            wsgScore[carrierSide] = wsgScore[carrierSide] + 1
+            dismissed.score = nil
+            AddTimer("flagRespawn", key, flag .. " flag respawns", icon, nil, FC(flag), opts)
+            Alert("capture")
+            CountCapture(carrierSide)
+            Notify(carrierSide .. " captured the " .. flag .. " flag!", carrierSide)
+        end
+
+    ----------------------------------------------------------
+    elseif curBG == "ab" then
+        local base
+        for _, b in ipairs(AB_BASES) do
+            if m:find(b:lower(), 1, true) then base = b; break end
+        end
+        if not base then return end
+        local who = WhoActed(m, eventFaction)
+        local key = "b:" .. base
+        local order = BASE_ORDER[base]
+
+        if m:find("has taken") or m:find("captured the") or m:find("was taken") then
+            -- fully captured: solid bar in the new owner's color
+            abOwner[base] = who
+            OwnedRow("baseStatus", key, base, ICON.base, who, "bases", order)
+            Learn(base, "base", "owned", who)
+            Flash(key, "baseTaken")
+            Alert("capture")
+            CountCapture(who)
+            Notify(base .. " captured by " .. tostring(who), who)
+        elseif m:find("defended") then
+            abOwner[base] = who
+            OwnedRow("baseStatus", key, base, ICON.base, who, "bases", order)
+            Learn(base, "base", "owned", who)
+            Flash(key, "baseTaken")
+        elseif m:find("assault") or m:find("claim") or m:find("control it") then
+            -- contested: capturer's color fills up over the current owner's color
+            local dur
+            local n, unit = m:match("in (%d+) (%a+)")
+            n = tonumber(n)
+            if n then dur = unit:find("^min") and n * 60 or n end
+            local prev = abOwner[base]
+            if prev == who then prev = nil end
+            if prev and prev == MySide() and who then
+                Notify(base .. " is under attack by the " .. who .. "!", who, "attack")
+            end
+            abOwner[base] = nil
+            ClearTimer(key)
+            Learn(base, "base", "contested", who)
+            AddTimer("baseCapture", key,
+                base .. (who and (" - " .. who .. " capturing") or " - contested"),
+                ICON.base, dur, FC(who),
+                { section = "bases", order = order, owner = prev, capturer = who, fillUp = true })
+        else
+            Unhandled(msg)
+        end
+
+    ----------------------------------------------------------
+    elseif curBG == "av" then
+        -- Boss yells (unconfirmed until the combat log shows the boss fighting)
+        if sender then
+            local trusted = sender:lower():find("herald", 1, true) ~= nil   -- the AV announcer
+            for name in pairs(AV_BOSS) do
+                if sender:find(name, 1, true) then
+                    BossYelled(name)
+                    trusted = true      -- bosses' own lines are still read below, just in case
+                    break
+                end
+            end
+            if not trusted then return end   -- some other NPC; nothing to track
+        end
+
+        local obj, kind
+        for _, o in ipairs(AV_OBJ) do
+            if m:find(o[1]:lower(), 1, true) then obj, kind = o[1], o[2]; break end
+        end
+        if not obj then
+            local n = msg:match("^(.-) is under attack")
+            if n then
+                obj = (n:gsub("^[Tt]he ", ""))
+                if m:find("will capture") then kind = "graveyard"
+                elseif n:lower():find("bunker") then kind = "bunker"
+                else kind = "tower" end
+            end
+        end
+        if not obj then return end
+
+        local icon = ICON[kind]
+        local underAttack = m:find("under attack") and true or false
+        local assaulted = (not underAttack) and m:find("assault") and true or false
+        local w
+        if underAttack then w = m:match("the (%a+) will") else w = m:match("by the (%a+)") end
+        local who = w and Capitalize(w) or ((assaulted and FirstFaction(m)) or WhoActed(m, eventFaction))
+        if who ~= "Alliance" and who ~= "Horde" then who = WhoActed(m, eventFaction) end
+
+        -- one row per object, in its own section, replaced as its state changes
+        local key = "o:" .. obj
+        local section, order = KIND_SECTION[kind], AV_ORDER[obj] or 99
+
+        if underAttack or assaulted then
+            -- the defender is the current owner: tracked for graveyards, the other side for towers/bunkers
+            local prev
+            if kind == "graveyard" then
+                prev = avOwner[obj]
+                if prev == who then prev = nil end
+            elseif who then
+                prev = (who == "Alliance") and "Horde" or "Alliance"
+            end
+            if prev and prev == MySide() and who and who ~= prev then
+                Notify(obj .. " is under attack by the " .. who .. "!", who, "attack")
+            end
+            local verb = (kind == "graveyard") and " capturing" or " attacking"
+            ClearTimer(key)
+            Learn(obj, kind, "contested", who)
+            AddTimer(kind, key, obj .. (who and (" - " .. who .. verb) or ""), icon, nil, FC(who),
+                { section = section, order = order, owner = prev, capturer = who, fillUp = true })
+        elseif m:find("destroyed") or m:find("burned") then
+            ClearTimer(key)
+            Learn(obj, kind, "destroyed", nil)
+            AddTimer("avStatus", key, obj, icon, 0, COLOR.destroyed,
+                { static = true, destroyed = true, text = "DESTROYED", section = section, order = order })
+            Flash(key, "avTaken")
+            Alert("capture")
+            CountCapture(who)
+            Notify(obj .. " destroyed" .. (who and (" by the " .. who) or ""), who)
+        elseif m:find("was taken") or m:find("has taken") or m:find("captured") then
+            avOwner[obj] = who
+            OwnedRow("avStatus", key, obj, icon, who, section, order)
+            Learn(obj, kind, "owned", who)
+            Flash(key, "avTaken")
+            Alert("capture")
+            CountCapture(who)
+            Notify(obj .. " captured by " .. tostring(who), who)
+        elseif m:find("defended") then
+            avOwner[obj] = who
+            OwnedRow("avStatus", key, obj, icon, who, section, order)
+            Learn(obj, kind, "owned", who)
+            Flash(key, "avTaken")
+        else
+            Unhandled(msg)
+        end
+    end
+end
+
+------------------------------------------------------------
+-- Display list
+------------------------------------------------------------
+-- Runs every 0.1s whether or not the window is shown: expires finished timers and
+-- plays the 10-second warning. (Drawing is separate, see the driver frame below.)
+-- Seconds left on the player's "Preparation" buff (the battleground start countdown), or nil
+local function PreparationLeft()
+    if not UnitAura then return nil end
+    for i = 1, 40 do
+        local name, _, _, _, _, expires = UnitAura("player", i, "HELPFUL")
+        if not name then return nil end
+        if name == "Preparation" and expires and expires > 0 then return expires - GetTime() end
+    end
+    return nil
+end
+
+local function Tick()
+    local now = GetTime()
+
+    -- Second source for the start time: the game's own Preparation buff. Works even if you
+    -- zoned in after the countdown messages were announced.
+    if curBG and not matchStart and now - lastScan >= 1 and db.bgs[curBG].enabled then
+        lastScan = now
+        local left = PreparationLeft()
+        if left and left > 0 then
+            prepSeen = true
+            local t = timers.battleStart
+            local cur = t and (t.start + t.duration - now)
+            if not cur or math.abs(cur - left) > 2 then
+                dismissed.matchTime = nil
+                AddTimer("battleStart", "battleStart", "Battle starts", ICON.clock, left, COLOR.clock,
+                    { section = "match", order = 1 })
+            end
+        elseif prepSeen then            -- buff gone: the gates are open
+            prepSeen = false
+            SetStart("Preparation buff ended")
+            timers.battleStart = nil
+        end
+    end
+
+    if curBG and (curBG == "av" or curBG == "ab") and now >= nextSync and db.bgs[curBG].enabled then
+        nextSync = now + 3
+        SyncLandmarks()
+    end
+
+    TallyScores(now)
+    if curBG and now >= nextScore then
+        nextScore = now + 2
+        UpdateScores(now)
+        if not matchOver and GetBattlefieldWinner then
+            local ok, w = pcall(GetBattlefieldWinner)
+            if ok and (w == 0 or w == 1) then MatchEnded(w == 1 and "Alliance" or "Horde", "game result") end
+        end
+    end
+
+    for key, t in pairs(timers) do
+        if t.expireAt and now > t.expireAt then
+            timers[key] = nil
+        elseif not t.static and not t.up then
+            local rem = t.start + t.duration - now
+            if rem <= 0 then
+                if key == "battleStart" then SetStart("countdown ended"); prepSeen = false end
+                timers[key] = nil
+            elseif db.warn and rem <= 10 and not t.warned and not t.dim and t.duration > 15 then
+                t.warned = true
+                Alert("warn")
+            end
+        end
+    end
+end
+
+-- Builds the flat, ordered list the window draws: section headers followed by their rows.
+local function BuildList()
+    local entries, now = {}, GetTime()
+    local scoreNote
+
+    for key, t in pairs(timers) do
+        local e = {
+            key = key, label = t.label, icon = t.icon, color = t.color,
+            section = t.section or "match", order = t.order or 50,
+            owner = t.owner, capturer = t.capturer, destroyed = t.destroyed, dim = t.dim,
+            flash = (t.flashUntil and t.flashUntil > now) and true or false,
+            sub = SubText(t),
+        }
+        if t.static then
+            e.static, e.text, e.rem, e.dur = true, t.text, 0, 1
+            entries[#entries + 1] = e
+        elseif t.up then
+            e.up, e.rem, e.dur = true, now - t.start, 1
+            e.conflict, e.text = t.conflict, t.text
+            entries[#entries + 1] = e
+        else
+            local rem = t.start + t.duration - now
+            if rem > 0 then   -- expiry and warning sounds are handled by Tick()
+                e.rem, e.dur, e.fillUp = rem, t.duration, t.fillUp and true or false
+                entries[#entries + 1] = e
+            end
+        end
+    end
+
+    if curBG and db.bgs[curBG].enabled then
+        if curBG == "wsg" and not dismissed.score and GetCfg("wsg", "score").enabled then
+            local a, h = wsgScore.Alliance, wsgScore.Horde
+            if a + h > 0 then
+                entries[#entries + 1] = {
+                    key = "score", virtual = true, static = true, label = "Flag captures",
+                    icon = ICON.flagA, color = COLOR.panel, rem = 0, dur = 1, section = "match", order = 0,
+                    text = string.format("|cff%sAlliance %d|r   |cff%sHorde %d|r",
+                        Hex(COLOR.Alliance), a, Hex(COLOR.Horde), h),
+                }
+            end
+        end
+
+        if curBG == "ab" and GetCfg(curBG, "scoreBoard").enabled then
+            local real = scoreInfo.Alliance.res ~= nil and scoreInfo.Horde.res ~= nil   -- the game gave us real scores
+            local counts = CountBases()
+            local bestSide, bestEta
+            if real or tallyOn or (counts.Alliance + counts.Horde) > 0 then
+                for _, side in ipairs({ "Alliance", "Horde" }) do
+                    local key = "score:" .. side
+                    if not dismissed[key] then
+                        local si, n = scoreInfo[side], counts[side]
+                        local rate = AB_RATE[min(n, 5)] or 0
+                        local label, text, frac, sub, eta
+                        if real and si.res and si.max and si.max > 0 then
+                            eta = si.eta
+                            label = side .. (si.bases and (" - " .. si.bases .. " bases") or "")
+                            text = string.format("%d/%d%s", si.res, si.max, eta and ("  " .. Fmt(eta)) or "")
+                            frac = min(1, si.res / si.max)
+                        elseif tallyOn then
+                            local res = abEst[side]
+                            eta = (rate > 0) and max(0, (AB_WIN - res) / rate) or nil
+                            label = string.format("%s - %d bases", side, n)
+                            text = string.format("~%d/%d%s", floor(res), AB_WIN, eta and ("  " .. Fmt(eta)) or "")
+                            frac = min(1, res / AB_WIN)
+                            sub = "Estimated from the bases held since the match began"
+                        else
+                            label = string.format("%s - %d bases", side, n)
+                            text = string.format("%.1f/s", rate)
+                            frac = n / 5
+                            sub = "Score unknown (joined late) - /bgt score <alliance> <horde> sets it"
+                        end
+                        entries[#entries + 1] = {
+                            key = key, virtual = true, progress = true, frac = frac, label = label,
+                            icon = (side == "Alliance") and ICON.flagA or ICON.flagH, color = FC(side),
+                            rem = 0, dur = 1, section = "score", order = (side == "Alliance") and 1 or 2,
+                            text = text, sub = sub,
+                        }
+                        if eta and (not bestEta or eta < bestEta) then bestSide, bestEta = side, eta end
+                    end
+                end
+            end
+            if bestSide then
+                scoreNote = Col(bestSide) .. " wins in " .. (real and "" or "~") .. Fmt(bestEta)
+            end
+        end
+
+        local rt = (GetBattlefieldInstanceRunTime and GetBattlefieldInstanceRunTime() or 0) / 1000
+        -- prefer the start we saw ourselves; otherwise the game's own run-time counter
+        local elapsed = matchStart and (now - matchStart) or (rt > 0 and rt or (now - enteredAt))
+        if elapsed and elapsed > 0 then
+            if not dismissed.matchTime and GetCfg(curBG, "matchTime").enabled then
+                entries[#entries + 1] = {
+                    key = "matchTime", virtual = true, up = true, dim = true, label = "Match time",
+                    icon = ICON.clock2, color = COLOR.clock, rem = elapsed, dur = 1, section = "match", order = 2,
+                }
+            end
+            local lc = GetCfg(curBG, "timeLimit")
+            local lim = GetDuration(curBG, "timeLimit")
+            if lc.enabled and lim > 0 and not dismissed.timeLimit then
+                local rem = lim - elapsed
+                if rem > 0 then
+                    entries[#entries + 1] = {
+                        key = "timeLimit", virtual = true, label = "Time left (match limit)",
+                        icon = ICON.limit, color = COLOR.limit, rem = rem, dur = lim, section = "match", order = 3,
+                    }
+                end
+            end
+        end
+    end
+
+    -- group by section, in a fixed order, with a header above each non-empty section
+    local by = {}
+    for _, e in ipairs(entries) do
+        local g = by[e.section]
+        if not g then g = {}; by[e.section] = g end
+        g[#g + 1] = e
+    end
+
+    local result, seen = {}, {}
+    local function add(sid)
+        local g = by[sid]
+        if not g or seen[sid] then return end
+        seen[sid] = true
+        table.sort(g, function(a, b)
+            if a.order ~= b.order then return a.order < b.order end
+            return tostring(a.label) < tostring(b.label)
+        end)
+        local counts
+        if sid == "score" then counts = scoreNote end
+        if sid == "bases" and GetCfg("ab", "baseSummary").enabled then
+            local a, h = 0, 0
+            for _, e in ipairs(g) do
+                if e.static and e.owner == "Alliance" then a = a + 1
+                elseif e.static and e.owner == "Horde" then h = h + 1 end
+            end
+            counts = string.format("|T%s:12|t |cff%sAlliance %d|r  |T%s:12|t |cff%sHorde %d|r",
+                ICON.flagA, Hex(COLOR.Alliance), a, ICON.flagH, Hex(COLOR.Horde), h)
+        end
+        result[#result + 1] = { header = true, key = "hdr:" .. sid, title = SECTION_TITLE[sid] or sid, counts = counts }
+        for _, e in ipairs(g) do result[#result + 1] = e end
+    end
+    for _, sid in ipairs(SECTION_ORDER[curBG or "any"]) do add(sid) end
+    for sid in pairs(by) do add(sid) end   -- any section not listed above
+    return result
+end
+
+------------------------------------------------------------
+-- Main window
+------------------------------------------------------------
+local ROW_H, GAP, HEADER_H = 20, 2, 24
+local frame = CreateFrame("Frame", "BGTimersFrame", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+frame:SetFrameStrata("MEDIUM")
+frame:SetMovable(true)
+frame:SetResizable(true)
+frame:SetClampedToScreen(true)
+frame:EnableMouse(true)
+frame:RegisterForDrag("LeftButton")
+if frame.SetResizeBounds then
+    frame:SetResizeBounds(170, 70, 600, 500)
+else
+    frame:SetMinResize(170, 70)
+    frame:SetMaxResize(600, 500)
+end
+frame:SetBackdrop({
+    bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+    edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+    tile = true, tileSize = 16, edgeSize = 12,
+    insets = { left = 3, right = 3, top = 3, bottom = 3 },
+})
+frame:Hide()
+
+local function SaveFrame()
+    local point, _, relPoint, x, y = frame:GetPoint()
+    db.frame.point, db.frame.relPoint, db.frame.x, db.frame.y = point, relPoint, x, y
+    db.frame.w, db.frame.h = frame:GetWidth(), frame:GetHeight()
+end
+
+frame:SetScript("OnDragStart", function(self)
+    if not db.locked then self:StartMoving() end
+end)
+frame:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    SaveFrame()
+end)
+frame:SetScript("OnShow", function() if db then db.shown = true end end)
+frame:SetScript("OnHide", function() if db then db.shown = false end end)
+
+-- Header
+local title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+title:SetPoint("TOPLEFT", 8, -7)
+title:SetJustifyH("LEFT")
+title:SetWordWrap(false)
+
+local function SmallButton(text, w)
+    local b = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    b:SetSize(w, 18)
+    b:SetText(text)
+    if b.SetNormalFontObject then
+        b:SetNormalFontObject(GameFontNormalSmall)
+        b:SetHighlightFontObject(GameFontHighlightSmall)
+    end
+    return b
+end
+
+local closeBtn = SmallButton("X", 20)
+closeBtn:SetPoint("TOPRIGHT", -4, -3)
+closeBtn:SetScript("OnClick", function() frame:Hide() end)
+
+local cfgBtn = SmallButton("Opts", 38)
+cfgBtn:SetPoint("RIGHT", closeBtn, "LEFT", -2, 0)
+
+local clearBtn = SmallButton("Clear", 40)
+clearBtn:SetPoint("RIGHT", cfgBtn, "LEFT", -2, 0)
+clearBtn:SetScript("OnClick", function()
+    if IsShiftKeyDown and IsShiftKeyDown() then wipe(timers) else ClearAll() end
+end)
+clearBtn:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:SetText("Clear timers")
+    GameTooltip:AddLine("Shift-click: also clear owned/destroyed rows", 0.8, 0.8, 0.8)
+    GameTooltip:Show()
+end)
+clearBtn:SetScript("OnLeave", GameTooltip_Hide)
+
+title:SetPoint("RIGHT", clearBtn, "LEFT", -4, 0)
+
+local function UpdateTitle()
+    if curBG then
+        title:SetText("BG Timers - " .. DEFS[curBG].name)
+    else
+        title:SetText("BG Timers (not in a BG)")
+    end
+end
+
+-- Empty-state text
+local emptyText = frame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+emptyText:SetPoint("CENTER", frame, "CENTER", 0, -6)
+
+local moreText = frame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+moreText:SetPoint("BOTTOMLEFT", 8, 6)
+
+-- Resize grip
+local grip = CreateFrame("Button", nil, frame)
+grip:SetSize(16, 16)
+grip:SetPoint("BOTTOMRIGHT", -2, 2)
+grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
+grip:SetScript("OnMouseUp", function()
+    frame:StopMovingOrSizing()
+    SaveFrame()
+end)
+
+-- Rows
+local rows = {}
+local scroll = 1          -- index of the first entry shown (mouse wheel scrolls)
+local HDR_H = 14          -- section header height
+
+local function ClearRowKey(row)
+    if not row.key then return end
+    if row.virtual then dismissed[row.key] = true else ClearTimer(row.key) end
+end
+
+local function OnWheel(_, delta)
+    scroll = max(1, scroll - delta)   -- clamped again in Refresh
+end
+frame:EnableMouseWheel(true)
+frame:SetScript("OnMouseWheel", OnWheel)
+
+local TEXTURES = {
+    { "Blizzard", "Interface\\TargetingFrame\\UI-StatusBar" },
+    { "Flat",     "Interface\\Buttons\\WHITE8X8" },
+    { "Raid",     "Interface\\RaidFrame\\Raid-Bar-Hp-Fill" },
+}
+local function TexPath()
+    return (TEXTURES[(db and db.texture) or 1] or TEXTURES[1])[2]
+end
+
+-- Position everything inside one row for the current layout (compact / detailed) and font size
+local function LayoutRow(r)
+    local detailed = db and db.layout == "detailed"
+    local isz = detailed and 24 or (ROW_H - 2)
+    local fs = (db and db.fontSize) or 11
+    local font = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
+    r:SetHeight(ROW_H)
+    r.icon:SetSize(isz, isz)
+    r.icon:ClearAllPoints()
+    r.icon:SetPoint("TOPLEFT", 1, detailed and -3 or -1)
+    r.clear:ClearAllPoints()
+    r.clear:SetPoint("TOPRIGHT", -2, detailed and -2 or -3)
+    r.bar:ClearAllPoints()
+    r.bar:SetPoint("TOPLEFT", r.icon, "TOPRIGHT", 2, detailed and 2 or -1)
+    r.bar:SetPoint("TOPRIGHT", r.clear, "TOPLEFT", -2, 1)
+    r.bar:SetHeight(detailed and 17 or (ROW_H - 4))
+    r.sub:ClearAllPoints()
+    r.sub:SetPoint("TOPLEFT", r.bar, "BOTTOMLEFT", 2, -1)
+    for _, f in ipairs({ r.name, r.time, r.sub, r.hdr, r.hdrCount }) do
+        f:SetShadowOffset(1, -1)
+        f:SetShadowColor(0, 0, 0, 1)
+    end
+    r.name:SetFont(font, fs)
+    r.time:SetFont(font, fs + (detailed and 1 or 0))
+    r.sub:SetFont(font, max(8, fs - 2))
+    r.hdr:SetFont(font, fs)
+    r.hdrCount:SetFont(font, max(8, fs - 1))
+    local tex = TexPath()
+    r.bar:SetStatusBarTexture(tex)
+    r.barBG:SetTexture(tex)
+end
+
+local function MakeRow(i)
+    local r = CreateFrame("Frame", nil, frame)
+    r:SetHeight(ROW_H)
+    r:EnableMouse(not (db and db.clickThrough))
+    r:EnableMouseWheel(true)
+    r:SetScript("OnMouseWheel", OnWheel)
+    r:SetScript("OnMouseUp", function(self, button)
+        if button == "RightButton" then ClearRowKey(self) end
+    end)
+
+    r.icon = r:CreateTexture(nil, "ARTWORK")
+    r.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+
+    r.clear = CreateFrame("Button", nil, r)
+    r.clear:SetSize(14, 14)
+    local x = r.clear:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    x:SetAllPoints()
+    x:SetText("|cffff4040x|r")
+    r.clear:SetScript("OnClick", function() ClearRowKey(r) end)
+    r.clear:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Clear row (or right-click the bar)")
+        GameTooltip:Show()
+    end)
+    r.clear:SetScript("OnLeave", GameTooltip_Hide)
+
+    r.bar = CreateFrame("StatusBar", nil, r)
+    r.bar:SetStatusBarTexture("Interface\\TargetingFrame\\UI-StatusBar")
+    r.bar:SetMinMaxValues(0, 1)
+
+    r.barBG = r.bar:CreateTexture(nil, "BACKGROUND")
+    r.barBG:SetAllPoints()
+    r.barBG:SetTexture("Interface\\TargetingFrame\\UI-StatusBar")
+
+    -- white pulse shown briefly after a capture / destroy / boss engage
+    r.flash = r.bar:CreateTexture(nil, "ARTWORK", nil, 1)
+    r.flash:SetAllPoints()
+    if r.flash.SetColorTexture then r.flash:SetColorTexture(1, 1, 1, 1) else r.flash:SetTexture(1, 1, 1, 1) end
+    r.flash:Hide()
+
+    -- yellow pulse for the last 10 seconds of a countdown
+    r.glow = r.bar:CreateTexture(nil, "ARTWORK", nil, 2)
+    r.glow:SetAllPoints()
+    if r.glow.SetColorTexture then r.glow:SetColorTexture(1, 0.9, 0.2, 1) else r.glow:SetTexture(1, 0.9, 0.2, 1) end
+    r.glow:Hide()
+
+    r.time = r.bar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    r.time:SetPoint("RIGHT", -3, 0)
+    r.name = r.bar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    r.name:SetPoint("LEFT", 3, 0)
+    r.name:SetPoint("RIGHT", r.time, "LEFT", -3, 0)
+    r.name:SetJustifyH("LEFT")
+    r.name:SetWordWrap(false)
+
+    -- second line (detailed layout only)
+    r.sub = r:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    r.sub:SetJustifyH("LEFT")
+    r.sub:Hide()
+
+    -- section header pieces
+    r.hdr = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    r.hdr:SetPoint("LEFT", 3, 0)
+    r.hdrCount = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    r.hdrCount:SetPoint("RIGHT", -3, 0)
+    r.hdrLine = r:CreateTexture(nil, "ARTWORK")
+    r.hdrLine:SetHeight(1)
+    r.hdrLine:SetPoint("LEFT", r.hdr, "RIGHT", 5, 0)
+    r.hdrLine:SetPoint("RIGHT", r.hdrCount, "LEFT", -5, 0)
+    if r.hdrLine.SetColorTexture then r.hdrLine:SetColorTexture(0.7, 0.7, 0.7, 0.35) else r.hdrLine:SetTexture(0.7, 0.7, 0.7, 0.35) end
+
+    LayoutRow(r)
+    rows[i] = r
+    return r
+end
+
+local function DrawRow(r, e, now)
+    r.key, r.virtual = e.key, e.virtual
+
+    if e.header then
+        r:SetHeight(HDR_H)
+        r.key = nil
+        r.icon:Hide(); r.clear:Hide(); r.bar:Hide(); r.sub:Hide()
+        r.hdr:SetText(e.title); r.hdr:Show()
+        r.hdrCount:SetText(e.counts or ""); r.hdrCount:Show()
+        r.hdrLine:Show()
+        return
+    end
+
+    r:SetHeight(ROW_H)
+    r.hdr:Hide(); r.hdrCount:Hide(); r.hdrLine:Hide()
+    r.icon:Show(); r.clear:Show(); r.bar:Show()
+    r.icon:SetTexture(e.icon)
+    r.name:SetText(e.label)
+    if db.layout == "detailed" and e.sub then
+        r.sub:SetText(e.sub); r.sub:Show()
+    else
+        r.sub:Hide()
+    end
+
+    local c = e.color or COLOR.neutral
+    local a = e.dim and 0.45 or 1
+
+    -- background: while something is being captured it shows the CURRENT owner (dimmed),
+    -- so "Horde owns it, Alliance is capturing" is a dim-red background with a blue fill
+    if e.capturer then
+        local o = e.owner and COLOR[e.owner] or COLOR.neutral
+        r.barBG:SetVertexColor(o[1] * 0.5, o[2] * 0.5, o[3] * 0.5, 1)
+    else
+        r.barBG:SetVertexColor(0.10, 0.10, 0.10, 0.8)
+    end
+
+    r.time:SetTextColor(1, 1, 1)
+    local glowing = false
+    if e.conflict then
+        -- seen on the map but we missed the start: a still, split bar - the current owner's
+        -- color on the left half, the attacker's color on the right half. Nothing moves, so it
+        -- cannot be mistaken for progress.
+        local oc = e.owner and COLOR[e.owner] or COLOR.neutral
+        r.bar:SetValue(0.5)
+        r.bar:SetStatusBarColor(oc[1], oc[2], oc[3], a)
+        r.barBG:SetVertexColor(c[1], c[2], c[3], 1)
+        r.time:SetText(e.text or "")
+    elseif e.progress then
+        r.bar:SetValue(max(0, min(1, e.frac or 0)))
+        r.bar:SetStatusBarColor(c[1], c[2], c[3], a)
+        r.time:SetText(e.text or "")
+    elseif e.static then
+        r.bar:SetValue(1)
+        r.bar:SetStatusBarColor(c[1], c[2], c[3], a)
+        r.time:SetText(e.text or "")
+    elseif e.up then
+        r.bar:SetValue(1)
+        r.bar:SetStatusBarColor(c[1], c[2], c[3], 0.85 * a)
+        r.time:SetText(Fmt(e.rem))
+    else
+        local v = max(0, min(1, e.rem / e.dur))
+        r.bar:SetValue(e.fillUp and (1 - v) or v)     -- captures fill up, other timers drain
+        r.bar:SetStatusBarColor(c[1], c[2], c[3], a)
+        r.time:SetText(Fmt(e.rem))
+        if e.rem <= 10 then
+            r.time:SetTextColor(1, 0.95, 0.2)   -- yellow, never red/blue
+            glowing = not e.dim
+        end
+    end
+
+    if e.flash then
+        r.flash:SetAlpha(0.10 + 0.22 * (0.5 + 0.5 * math.sin(now * 8)))
+        r.flash:Show()
+    else
+        r.flash:Hide()
+    end
+    if glowing then
+        r.glow:SetAlpha(0.06 + 0.16 * (0.5 + 0.5 * math.sin(now * 5)))
+        r.glow:Show()
+    else
+        r.glow:Hide()
+    end
+end
+
+-- Apply look-and-feel settings: colors, layout, bar style, scale, click-through
+ApplyAppearance = function()
+    ApplyTheme(db.theme or 1)
+    ROW_H = (db.layout == "detailed") and 32 or 20
+    for _, r in ipairs(rows) do LayoutRow(r) end
+    frame:SetScale(db.scale or 1)
+    local mouse = not db.clickThrough
+    frame:EnableMouse(mouse)
+    frame:EnableMouseWheel(mouse)
+    for _, r in ipairs(rows) do r:EnableMouse(mouse); r.clear:EnableMouse(mouse) end
+    closeBtn:EnableMouse(mouse); cfgBtn:EnableMouse(mouse); clearBtn:EnableMouse(mouse); grip:EnableMouse(mouse)
+end
+
+local function Refresh()
+    local list = BuildList()
+    local n, now = #list, GetTime()
+    local avail = frame:GetHeight() - HEADER_H - 16
+
+    local function eh(e) return (e.header and HDR_H or ROW_H) + GAP end
+    local function tail(i) local t = 0; for k = i, n do t = t + eh(list[k]) end; return t end
+
+    if scroll > n then scroll = max(1, n) end
+    if scroll < 1 then scroll = 1 end
+    while scroll > 1 and tail(scroll - 1) <= avail + GAP do scroll = scroll - 1 end  -- don't leave blank space
+
+    local shown, used, y = 0, 0, HEADER_H
+    for i = scroll, n do
+        local e = list[i]
+        local h = eh(e)
+        if shown > 0 and used + h - GAP > avail then break end
+        shown = shown + 1
+        local r = rows[shown] or MakeRow(shown)
+        r:ClearAllPoints()
+        r:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, -y)
+        r:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -5, -y)
+        DrawRow(r, e, now)
+        r:Show()
+        y, used = y + h, used + h
+    end
+    for i = shown + 1, #rows do
+        rows[i].key = nil
+        rows[i]:Hide()
+    end
+
+    if n == 0 then
+        if curBG and not db.bgs[curBG].enabled then
+            emptyText:SetText(DEFS[curBG].name .. " timers are disabled")
+        elseif curBG then
+            emptyText:SetText("No active timers")
+        else
+            emptyText:SetText("Waiting for a battleground...")
+        end
+        emptyText:Show()
+    else
+        emptyText:Hide()
+    end
+
+    local above, below = 0, 0
+    for i = 1, scroll - 1 do if not list[i].header then above = above + 1 end end
+    for i = scroll + shown, n do if not list[i].header then below = below + 1 end end
+    if above + below > 0 then
+        moreText:SetText((above > 0 and ("+" .. above .. " above  ") or "") ..
+            (below > 0 and ("+" .. below .. " below") or "") .. " (mouse wheel)")
+    else
+        moreText:SetText("")
+    end
+end
+
+-- A hidden frame gets no OnUpdate, so timers must not be driven from the window
+-- itself. This separate always-shown frame keeps timers and warning sounds running
+-- while the window is hidden, and only draws when the window is visible.
+local driver = CreateFrame("Frame")
+local acc = 0
+driver:SetScript("OnUpdate", function(_, dt)
+    if not db then return end
+    acc = acc + dt
+    if acc >= 0.1 then
+        acc = 0
+        Tick()
+        if UpdateGlow then UpdateGlow(GetTime()) end
+        if frame:IsShown() then Refresh() end
+    end
+end)
+
+------------------------------------------------------------
+-- Battleground detection
+------------------------------------------------------------
+local warnedZone = false
+function DetectBG()
+    local id
+    if forcedBG then
+        id = (forcedBG ~= "off") and forcedBG or nil
+    else
+        local _, t = IsInInstance()
+        if t == "pvp" then
+            local zone = GetRealZoneText()
+            if not zone or zone == "" then   -- zone text can lag behind right after loading in
+                zone = GetInstanceInfo and (GetInstanceInfo())
+            end
+            id = NAME2ID[zone or ""]
+        end
+    end
+    if not id and not forcedBG and select(2, IsInInstance()) == "pvp" and not warnedZone then
+        warnedZone = true
+        print("|cff55ccffBG Timers:|r unrecognized battleground zone name: " .. tostring(GetRealZoneText()))
+    end
+    if id ~= curBG then
+        if curBG and not matchOver and matchStart and GetTime() - matchStart > 120 then
+            MatchEnded(nil, "left early")
+        end
+        curBG = id
+        wipe(timers)
+        wipe(dismissed)
+        wipe(abOwner)
+        wipe(avOwner)
+        matchStart, prepSeen, lastScan = nil, false, 0
+        enteredAt = GetTime()
+        nextSync = enteredAt + 3
+        wipe(learnQ)
+        wipe(seenState)
+        abEst.Alliance, abEst.Horde, tallyOn, lastTally = 0, 0, false, GetTime()
+        startSrc, matchOver, nextScore, attackUntil, attackText = "none", false, 0, 0, nil
+        stats.ours, stats.theirs = 0, 0
+        scoreInfo = { Alliance = { hist = {} }, Horde = { hist = {} } }
+        wipe(lastAnnounce)
+        if id then LogLine("--- entered " .. DEFS[id].name .. " ---") end
+        wipe(reported); reportedN = 0
+        wipe(bossYellAt)
+        wipe(bossLive)
+        wsgScore.Alliance, wsgScore.Horde = 0, 0
+        if ev then   -- only listen to the combat log while in Alterac Valley
+            if id == "av" then
+                ev:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+            else
+                ev:UnregisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+            end
+        end
+        if id == "av" then
+            -- Everyone starts with their own side's bunkers/towers and two graveyards
+            local start = {
+                ["Stormpike Aid Station"] = "Alliance", ["Stormpike Graveyard"] = "Alliance",
+                ["Dun Baldar North Bunker"] = "Alliance", ["Dun Baldar South Bunker"] = "Alliance",
+                ["Icewing Bunker"] = "Alliance", ["Stonehearth Bunker"] = "Alliance",
+                ["Frostwolf Graveyard"] = "Horde", ["Frostwolf Relief Hut"] = "Horde",
+                ["Iceblood Tower"] = "Horde", ["Tower Point"] = "Horde",
+                ["Irondeep Mine"] = "Alliance", ["Coldtooth Mine"] = "Horde",
+                ["East Frostwolf Tower"] = "Horde", ["West Frostwolf Tower"] = "Horde",
+            }
+            for _, o in ipairs(AV_OBJ) do
+                local who = start[o[1]]
+                if who then
+                    if o[2] == "graveyard" then avOwner[o[1]] = who end
+                    OwnedRow("avStatus", "o:" .. o[1], o[1], ICON[o[2]], who, KIND_SECTION[o[2]], AV_ORDER[o[1]])
+                end
+            end
+        end
+        UpdateTitle()
+        if id then
+            print("|cff55ccffBG Timers:|r tracking " .. DEFS[id].name)
+        end
+        if id and db.autoShow then frame:Show() end
+    end
+end
+
+------------------------------------------------------------
+-- Minimap button
+------------------------------------------------------------
+local mm = CreateFrame("Button", "BGTimersMinimapButton", Minimap)
+mm:SetSize(31, 31)
+mm:SetFrameStrata("MEDIUM")
+mm:SetFrameLevel(8)
+mm:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+mm:RegisterForDrag("LeftButton")
+mm:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+
+local mmBG = mm:CreateTexture(nil, "BACKGROUND")
+mmBG:SetSize(20, 20)
+mmBG:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+mmBG:SetPoint("TOPLEFT", 7, -5)
+
+local mmIcon = mm:CreateTexture(nil, "ARTWORK")
+mmIcon:SetSize(17, 17)
+mmIcon:SetTexture(ICON.clock)
+mmIcon:SetTexCoord(0.05, 0.95, 0.05, 0.95)
+mmIcon:SetPoint("TOPLEFT", 7, -6)
+
+local mmBorder = mm:CreateTexture(nil, "OVERLAY")
+mmBorder:SetSize(53, 53)
+mmBorder:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+mmBorder:SetPoint("TOPLEFT")
+
+local mmGlow = mm:CreateTexture(nil, "OVERLAY")
+mmGlow:SetSize(44, 44)
+mmGlow:SetPoint("CENTER", mmIcon, "CENTER")
+mmGlow:SetTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+mmGlow:SetBlendMode("ADD")
+mmGlow:SetVertexColor(1, 0.3, 0.2)
+mmGlow:Hide()
+
+-- Pulses while one of OUR objectives is under attack
+UpdateGlow = function(now)
+    if attackUntil > now then
+        mmGlow:SetAlpha(0.45 + 0.45 * math.sin(now * 6))
+        mmGlow:Show()
+    else
+        mmGlow:Hide()
+    end
+end
+
+local function PlaceMinimap()
+    local a = math.rad(db.minimapAngle or 215)
+    mm:ClearAllPoints()
+    mm:SetPoint("CENTER", Minimap, "CENTER", math.cos(a) * 80, math.sin(a) * 80)
+end
+
+mm:SetScript("OnDragStart", function(self)
+    self:SetScript("OnUpdate", function()
+        local mx, my = Minimap:GetCenter()
+        local px, py = GetCursorPosition()
+        local s = Minimap:GetEffectiveScale()
+        px, py = px / s, py / s
+        db.minimapAngle = math.deg(math.atan2(py - my, px - mx))
+        PlaceMinimap()
+    end)
+end)
+mm:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
+
+local ToggleConfig -- forward declaration
+mm:SetScript("OnClick", function(_, button)
+    if button == "RightButton" then
+        ToggleConfig()
+    else
+        frame:SetShown(not frame:IsShown())
+    end
+end)
+mm:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:SetText("BG Timers")
+    GameTooltip:AddLine("Left-click: show/hide window", 1, 1, 1)
+    GameTooltip:AddLine("Right-click: settings", 1, 1, 1)
+    GameTooltip:AddLine("Drag: move icon", 0.7, 0.7, 0.7)
+    if attackText and attackUntil > GetTime() then GameTooltip:AddLine(attackText, 1, 0.4, 0.3) end
+    GameTooltip:Show()
+end)
+mm:SetScript("OnLeave", GameTooltip_Hide)
+
+------------------------------------------------------------
+-- Settings window
+------------------------------------------------------------
+local cfg
+
+local function NewCheck(parent, x, y, label, font, get, set)
+    local cb = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
+    cb:SetSize(22, 22)
+    cb:SetPoint("TOPLEFT", x, y)
+    cb:SetChecked(get())
+    cb:SetScript("OnClick", function(self) set(self:GetChecked() and true or false) end)
+    local fs = cb:CreateFontString(nil, "OVERLAY", font or "GameFontHighlightSmall")
+    fs:SetPoint("LEFT", cb, "RIGHT", 2, 0)
+    fs:SetText(label)
+    return cb, fs
+end
+
+local sliderN = 0
+local function NewSlider(parent, x, y, label, lo, hi, step, fmtv, get, set)
+    sliderN = sliderN + 1
+    local name = "BGTimersSlider" .. sliderN
+    local sl = CreateFrame("Slider", name, parent, "OptionsSliderTemplate")
+    sl:SetPoint("TOPLEFT", x, y)
+    sl:SetWidth(200)
+    sl:SetMinMaxValues(lo, hi)
+    sl:SetValueStep(step)
+    if sl.SetObeyStepOnDrag then sl:SetObeyStepOnDrag(true) end
+    sl:SetValue(get())
+    local low, high, txt = _G[name .. "Low"], _G[name .. "High"], _G[name .. "Text"]
+    if low then low:SetText(fmtv(lo)) end
+    if high then high:SetText(fmtv(hi)) end
+    if txt then txt:SetText(label .. ": " .. fmtv(get())) end
+    sl:SetScript("OnValueChanged", function(_, v)
+        set(v)
+        if txt then txt:SetText(label .. ": " .. fmtv(v)) end
+    end)
+    return sl
+end
+
+local function NewCycle(parent, x, y, w, text, onClick)
+    local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+    b:SetSize(w, 20)
+    b:SetPoint("TOPLEFT", x, y)
+    b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    b:SetText(text())
+    b:SetScript("OnClick", function(self, button)
+        onClick(button == "RightButton" and -1 or 1)
+        self:SetText(text())
+    end)
+    return b
+end
+
+local function BuildConfig()
+    local c = CreateFrame("Frame", "BGTimersConfig", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+    c:SetSize(420, 640)
+    c:SetPoint("CENTER")
+    c:SetFrameStrata("DIALOG")
+    c:SetMovable(true)
+    c:SetClampedToScreen(true)
+    c:EnableMouse(true)
+    c:RegisterForDrag("LeftButton")
+    c:SetScript("OnDragStart", c.StartMoving)
+    c:SetScript("OnDragStop", c.StopMovingOrSizing)
+    c:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true, tileSize = 32, edgeSize = 32,
+        insets = { left = 11, right = 12, top = 12, bottom = 11 },
+    })
+    tinsert(UISpecialFrames, "BGTimersConfig")
+
+    local t = c:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    t:SetPoint("TOP", 0, -16)
+    t:SetText("BG Timers - Settings")
+
+    local x = CreateFrame("Button", nil, c, "UIPanelCloseButton")
+    x:SetPoint("TOPRIGHT", -6, -6)
+
+    local sf = CreateFrame("ScrollFrame", "BGTimersConfigScroll", c, "UIPanelScrollFrameTemplate")
+    sf:SetPoint("TOPLEFT", 18, -44)
+    sf:SetPoint("BOTTOMRIGHT", -34, 38)
+    local content = CreateFrame("Frame", nil, sf)
+    content:SetSize(350, 100)
+    sf:SetScrollChild(content)
+
+    local cy = -2
+    local function Heading(text)
+        local fs = content:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+        fs:SetPoint("TOPLEFT", 0, cy)
+        fs:SetText(text)
+        cy = cy - 24
+    end
+    local function Check(label, get, set)
+        NewCheck(content, 0, cy, label, nil, get, set)
+        cy = cy - 22
+    end
+
+    Heading("General")
+    Check("Show minimap icon", function() return db.showMinimap end,
+        function(v) db.showMinimap = v; mm:SetShown(v) end)
+    Check("Auto-show window when entering a battleground", function() return db.autoShow end,
+        function(v) db.autoShow = v end)
+    Check("Lock window position (resizing still works)", function() return db.locked end,
+        function(v) db.locked = v end)
+    Check("Click-through (mouse ignores the window; /bgt lock)", function() return db.clickThrough end,
+        function(v) db.clickThrough = v; ApplyAppearance() end)
+
+    cy = cy - 6
+    Heading("Alerts")
+    Check("Play sounds", function() return db.sound end, function(v) db.sound = v end)
+    Check("Warning sound when a timer has 10 seconds left", function() return db.warn end,
+        function(v) db.warn = v end)
+    Check("On-screen banners for captures and attacks", function() return db.banner end,
+        function(v) db.banner = v end)
+    Check("Announce attacks on my objectives in battleground chat", function() return db.announce end,
+        function(v) db.announce = v end)
+    for _, kind in ipairs(SOUND_KINDS) do
+        local fs = content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs:SetPoint("TOPLEFT", 4, cy - 4)
+        fs:SetText(SOUND_LABEL[kind])
+        local function cur()
+            local v = db.sounds[kind]
+            if v == nil then v = SOUND_DEFAULT[kind] end
+            return v
+        end
+        NewCycle(content, 170, cy, 160,
+            function() local v = cur(); return v == 0 and "Off" or SOUND_PRESETS[v][1] end,
+            function(dir)
+                local v = (cur() + dir) % (#SOUND_PRESETS + 1)
+                db.sounds[kind] = v
+                if v > 0 then pcall(PlaySound, SOUND_PRESETS[v][2]) end
+            end)
+        cy = cy - 24
+    end
+
+    cy = cy - 6
+    Heading("Look")
+    Check("Detailed rows (taller, with a status line under each bar)",
+        function() return db.layout == "detailed" end,
+        function(v) db.layout = v and "detailed" or "compact"; ApplyAppearance() end)
+    cy = cy - 4
+    NewSlider(content, 6, cy, "Window opacity", 0.2, 1, 0.05,
+        function(v) return string.format("%d%%", floor(v * 100 + 0.5)) end,
+        function() return db.alpha end,
+        function(v) db.alpha = v; frame:SetBackdropColor(0, 0, 0, v) end)
+    cy = cy - 40
+    NewSlider(content, 6, cy, "Window size", 0.6, 1.6, 0.05,
+        function(v) return string.format("%d%%", floor(v * 100 + 0.5)) end,
+        function() return db.scale end,
+        function(v) db.scale = v; ApplyAppearance() end)
+    cy = cy - 40
+    NewSlider(content, 6, cy, "Text size", 8, 16, 1,
+        function(v) return tostring(floor(v + 0.5)) end,
+        function() return db.fontSize end,
+        function(v) db.fontSize = floor(v + 0.5); ApplyAppearance() end)
+    cy = cy - 40
+    local ctl = content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    ctl:SetPoint("TOPLEFT", 4, cy - 4)
+    ctl:SetText("Faction colors")
+    NewCycle(content, 110, cy, 230, function() return THEMES[db.theme][1] end,
+        function(dir)
+            db.theme = (db.theme - 1 + dir) % #THEMES + 1
+            ApplyAppearance()
+        end)
+    cy = cy - 24
+    local ctx = content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    ctx:SetPoint("TOPLEFT", 4, cy - 4)
+    ctx:SetText("Bar style")
+    NewCycle(content, 110, cy, 230, function() return TEXTURES[db.texture][1] end,
+        function(dir)
+            db.texture = (db.texture - 1 + dir) % #TEXTURES + 1
+            ApplyAppearance()
+        end)
+    cy = cy - 34
+
+    Heading("Battlegrounds and timers")
+    for _, id in ipairs(ORDER) do
+        local d = DEFS[id]
+        NewCheck(content, 0, cy, "Enable " .. d.name .. " timers", "GameFontNormal",
+            function() return db.bgs[id].enabled end,
+            function(v) db.bgs[id].enabled = v end)
+        cy = cy - 24
+        for _, td in ipairs(d.timers) do
+            local tid = td.id
+            NewCheck(content, 20, cy, td.name, nil,
+                function() return GetCfg(id, tid).enabled end,
+                function(v) GetCfg(id, tid).enabled = v end)
+            if td.editable then
+                local eb = CreateFrame("EditBox", nil, content, "InputBoxTemplate")
+                eb:SetSize(40, 18)
+                eb:SetPoint("TOPLEFT", 284, cy - 2)
+                eb:SetAutoFocus(false)
+                eb:SetNumeric(true)
+                eb:SetMaxLetters(5)
+                eb:SetText(tostring(GetDuration(id, tid)))
+                local function commit(self)
+                    local v = tonumber(self:GetText())
+                    if v and v >= 0 then
+                        GetCfg(id, tid).duration = v
+                    else
+                        GetCfg(id, tid).duration = nil
+                    end
+                    self:SetText(tostring(GetDuration(id, tid)))
+                end
+                eb:SetScript("OnEnterPressed", function(self) commit(self); self:ClearFocus() end)
+                eb:SetScript("OnEditFocusLost", commit)
+                eb:SetScript("OnEscapePressed", function(self)
+                    self:SetText(tostring(GetDuration(id, tid)))
+                    self:ClearFocus()
+                end)
+                local sfs = content:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+                sfs:SetPoint("LEFT", eb, "RIGHT", 3, 0)
+                sfs:SetText("sec")
+            end
+            cy = cy - 20
+        end
+        cy = cy - 10
+    end
+    content:SetHeight(-cy + 10)
+
+    local hint = c:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    hint:SetPoint("BOTTOM", 0, 18)
+    hint:SetText("Click a button for next / right-click for previous. /bgt help for commands.")
+
+    c:Hide()
+    return c
+end
+
+ToggleConfig = function()
+    if not cfg then cfg = BuildConfig() end
+    cfg:SetShown(not cfg:IsShown())
+end
+cfgBtn:SetScript("OnClick", ToggleConfig)
+
+-- Reports which map / score functions exist on this client and what they return
+local function ProbeLines()
+    local L = {}
+    local function add(x) L[#L + 1] = x end
+    local function has(name) return _G[name] ~= nil and "yes" or "NO" end
+    add("functions: GetNumMapLandmarks " .. has("GetNumMapLandmarks") .. ", GetMapLandmarkInfo " .. has("GetMapLandmarkInfo")
+        .. ", GetNumWorldStateUI " .. has("GetNumWorldStateUI") .. ", GetWorldStateUIInfo " .. has("GetWorldStateUIInfo")
+        .. ", GetBattlefieldWinner " .. has("GetBattlefieldWinner") .. ", UnitAura " .. has("UnitAura"))
+    add("tables: C_Map " .. has("C_Map") .. ", C_AreaPoiInfo " .. has("C_AreaPoiInfo")
+        .. ", C_UIWidgetManager " .. has("C_UIWidgetManager") .. ", C_PvP " .. has("C_PvP"))
+    if GetNumMapLandmarks then add("classic landmark count: " .. tostring(GetNumMapLandmarks())) end
+    if C_Map and C_Map.GetBestMapForUnit then
+        local ok, id = pcall(C_Map.GetBestMapForUnit, "player")
+        add("map id for player: " .. tostring(ok and id or "none"))
+        if ok and id and C_Map.GetMapInfo then
+            local ok2, mi = pcall(C_Map.GetMapInfo, id)
+            if ok2 and type(mi) == "table" then add("map name: " .. tostring(mi.name)) end
+        end
+        if ok and id and C_AreaPoiInfo and C_AreaPoiInfo.GetAreaPOIForMap then
+            local ok3, ids = pcall(C_AreaPoiInfo.GetAreaPOIForMap, id)
+            add("area points of interest: " .. ((ok3 and type(ids) == "table") and #ids or "error"))
+        end
+    end
+    for i, lm in ipairs(ReadLandmarks()) do
+        if i > 30 then add("  ..."); break end
+        add(string.format("  marker %s | %s | %s | icon %s", tostring(lm.i), lm.name, lm.desc, tostring(lm.tex)))
+    end
+    -- everything the game says about each objective: all fields, seconds left, attached widgets
+    if C_AreaPoiInfo then
+        local names = {}
+        for k, v in pairs(C_AreaPoiInfo) do if type(v) == "function" then names[#names + 1] = k end end
+        table.sort(names)
+        add("C_AreaPoiInfo functions: " .. table.concat(names, ", "))
+    end
+    if C_Map and C_Map.GetBestMapForUnit and C_AreaPoiInfo and C_AreaPoiInfo.GetAreaPOIForMap then
+        local okm, mid = pcall(C_Map.GetBestMapForUnit, "player")
+        local oki, ids = false, nil
+        if okm and mid then oki, ids = pcall(C_AreaPoiInfo.GetAreaPOIForMap, mid) end
+        if oki and type(ids) == "table" then
+            local W2 = C_UIWidgetManager
+            for n, id in ipairs(ids) do
+                if n > 30 then add("  ..."); break end
+                local ok2, info = pcall(C_AreaPoiInfo.GetAreaPOIInfo, mid, id)
+                if ok2 and type(info) == "table" then
+                    local keys = {}
+                    for k, v in pairs(info) do
+                        local tv = type(v)
+                        if tv == "string" or tv == "number" or tv == "boolean" then keys[#keys + 1] = k end
+                    end
+                    table.sort(keys)
+                    local parts = {}
+                    for _, k in ipairs(keys) do parts[#parts + 1] = k .. "=" .. tostring(info[k]) end
+                    local secs = "n/a"
+                    if C_AreaPoiInfo.GetAreaPOISecondsLeft then
+                        local ok3, sl = pcall(C_AreaPoiInfo.GetAreaPOISecondsLeft, id)
+                        secs = ok3 and tostring(sl) or "error"
+                    end
+                    add(string.format("poi %s | seconds left: %s | %s", tostring(id), secs, table.concat(parts, "; ")))
+                    local setID = info.tooltipWidgetSet or info.widgetSetID
+                    if setID and W2 and W2.GetAllWidgetsBySetID then
+                        local ok4, widgets = pcall(W2.GetAllWidgetsBySetID, setID)
+                        if ok4 and type(widgets) == "table" then
+                            for _, w in ipairs(widgets) do
+                                local wid = (type(w) == "table") and w.widgetID or w
+                                add("    tooltip widget " .. tostring(wid) .. " of set " .. tostring(setID))
+                                for _, getter in ipairs(WIDGET_GETTERS) do
+                                    local g = W2[getter]
+                                    if g then
+                                        local ok5, wi = pcall(g, wid)
+                                        if ok5 and type(wi) == "table" then
+                                            local wk = {}
+                                            for k, v in pairs(wi) do
+                                                local tv = type(v)
+                                                if tv == "string" or tv == "number" or tv == "boolean" then wk[#wk + 1] = k end
+                                            end
+                                            table.sort(wk)
+                                            local wp = {}
+                                            for _, k in ipairs(wk) do wp[#wp + 1] = k .. "=" .. tostring(wi[k]) end
+                                            add("      " .. getter .. ": " .. table.concat(wp, "; "))
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if GetNumWorldStateUI then
+        add("world state entries: " .. tostring(GetNumWorldStateUI()))
+        for i = 1, min(GetNumWorldStateUI() or 0, 20) do
+            local r = { pcall(GetWorldStateUIInfo, i) }
+            local parts = {}
+            for k = 2, #r do parts[#parts + 1] = tostring(r[k]) end
+            add("  world state " .. i .. ": " .. table.concat(parts, " | "))
+        end
+    end
+    local W = C_UIWidgetManager
+    if W then
+        for _, setGetter in ipairs({ "GetTopCenterWidgetSetID", "GetBelowMinimapWidgetSetID", "GetObjectiveTrackerWidgetSetID" }) do
+            local fn = W[setGetter]
+            if fn then
+                local ok, setID = pcall(fn)
+                add(setGetter .. ": " .. tostring(ok and setID or "error"))
+                if ok and setID and W.GetAllWidgetsBySetID then
+                    local ok2, widgets = pcall(W.GetAllWidgetsBySetID, setID)
+                    if ok2 and type(widgets) == "table" then
+                        for _, w in ipairs(widgets) do
+                            local id = (type(w) == "table") and w.widgetID or w
+                            add("  widget " .. tostring(id) .. " type " .. tostring(type(w) == "table" and w.widgetType or "?"))
+                            for _, getter in ipairs(WIDGET_GETTERS) do
+                                local g = W[getter]
+                                if g then
+                                    local ok3, info = pcall(g, id)
+                                    if ok3 and type(info) == "table" then
+                                        local keys = {}
+                                        for k, v in pairs(info) do
+                                            local tv = type(v)
+                                            if tv == "string" or tv == "number" or tv == "boolean" then keys[#keys + 1] = k end
+                                        end
+                                        table.sort(keys)
+                                        local parts = {}
+                                        for _, k in ipairs(keys) do parts[#parts + 1] = k .. "=" .. tostring(info[k]) end
+                                        add("    " .. getter:gsub("Get", ""):gsub("WidgetVisualizationInfo", "") .. ": " .. table.concat(parts, "; "))
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return L
+end
+
+-- Everything needed to diagnose a problem, in one block that can be copied out of the game
+local function Snapshot()
+    local L = {}
+    local function add(x) L[#L + 1] = x end
+    add(string.format("BG Timers snapshot | game build %s | BG %s%s", tostring(GetBuildInfo and select(4, GetBuildInfo()) or "?"),
+        tostring(curBG), forcedBG and " (forced)" or ""))
+    add(string.format("start: %s | entered %ds ago | result recorded: %s | my side: %s",
+        matchStart and string.format("%s, %ds ago", startSrc, floor(GetTime() - matchStart)) or "not seen",
+        floor(GetTime() - enteredAt), tostring(matchOver), tostring(MySide())))
+    for _, lm in ipairs(ReadLandmarks()) do
+        add(string.format("marker #%d | %s | %s | icon %s", lm.i, lm.name, lm.desc, tostring(lm.tex)))
+    end
+    for _, str in ipairs(CollectStrings()) do add("score text | " .. str) end
+    add("--- what this client provides ---")
+    for _, l in ipairs(ProbeLines()) do add(l) end
+    for i = 1, 40 do
+        local n, _, _, _, _, e = UnitAura and UnitAura("player", i, "HELPFUL")
+        if not n then break end
+        add(string.format("buff | %s | %s", n, tostring(e and e > 0 and floor(e - GetTime()) or 0)))
+    end
+    add("--- battleground messages (oldest first) ---")
+    for _, l in ipairs(db.log) do add(l) end
+    return table.concat(L, "\n")
+end
+
+local logWin
+local function ShowLog()
+    if not logWin then
+        local w = CreateFrame("Frame", "BGTimersLog", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+        w:SetSize(560, 380)
+        w:SetPoint("CENTER")
+        w:SetFrameStrata("DIALOG")
+        w:SetMovable(true)
+        w:EnableMouse(true)
+        w:RegisterForDrag("LeftButton")
+        w:SetScript("OnDragStart", w.StartMoving)
+        w:SetScript("OnDragStop", w.StopMovingOrSizing)
+        w:SetBackdrop({
+            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+            tile = true, tileSize = 32, edgeSize = 32,
+            insets = { left = 11, right = 12, top = 12, bottom = 11 },
+        })
+        tinsert(UISpecialFrames, "BGTimersLog")
+        local t = w:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        t:SetPoint("TOP", 0, -14)
+        t:SetText("BG Timers log - press Ctrl+C to copy, then paste it to Claude")
+        local x = CreateFrame("Button", nil, w, "UIPanelCloseButton")
+        x:SetPoint("TOPRIGHT", -6, -6)
+        local sf = CreateFrame("ScrollFrame", "BGTimersLogScroll", w, "UIPanelScrollFrameTemplate")
+        sf:SetPoint("TOPLEFT", 18, -40)
+        sf:SetPoint("BOTTOMRIGHT", -34, 16)
+        local eb = CreateFrame("EditBox", nil, sf)
+        eb:SetMultiLine(true)
+        eb:SetAutoFocus(false)
+        eb:SetFontObject(ChatFontNormal or GameFontHighlightSmall)
+        eb:SetTextColor(1, 1, 1)
+        eb:SetTextInsets(2, 2, 2, 2)
+        eb:SetWidth(490)
+        eb:SetHeight(300)
+        eb:SetScript("OnEscapePressed", function(self) self:ClearFocus(); w:Hide() end)
+        eb:SetScript("OnEditFocusLost", function(self) self:HighlightText(0, 0) end)
+        -- never leave keyboard focus in a hidden box, or Enter stops opening the chat line
+        w:SetScript("OnHide", function() eb:ClearFocus() end)
+        x:SetScript("OnClick", function() eb:ClearFocus(); w:Hide() end)
+        sf:SetScrollChild(eb)
+        w.edit = eb
+        logWin = w
+    end
+    local text = Snapshot()
+    logWin.edit:SetText(text)
+    local _, nl = text:gsub("\n", "")
+    logWin.edit:SetHeight(max(300, (nl + 2) * 15))
+    logWin:Show()
+    logWin.edit:SetFocus()
+    logWin.edit:HighlightText()
+end
+
+------------------------------------------------------------
+-- Events / startup
+------------------------------------------------------------
+ev = CreateFrame("Frame")
+ev:RegisterEvent("ADDON_LOADED")
+ev:RegisterEvent("PLAYER_ENTERING_WORLD")
+ev:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+-- Only channels that players cannot write to. Player-typed channels (raid warning,
+-- raid, say, ...) must never be parsed, or anyone could fake a capture timer by
+-- typing a message that looks like one.
+ev:RegisterEvent("CHAT_MSG_BG_SYSTEM_NEUTRAL")
+ev:RegisterEvent("CHAT_MSG_BG_SYSTEM_ALLIANCE")
+ev:RegisterEvent("CHAT_MSG_BG_SYSTEM_HORDE")
+ev:RegisterEvent("CHAT_MSG_RAID_BOSS_EMOTE")
+ev:RegisterEvent("CHAT_MSG_MONSTER_YELL")
+ev:RegisterEvent("CHAT_MSG_MONSTER_SAY")
+ev:RegisterEvent("CHAT_MSG_MONSTER_EMOTE")
+
+local debugOn = false
+ev:SetScript("OnEvent", function(_, event, arg1, arg2)
+    if debugOn and event:find("^CHAT_MSG") and select(2, IsInInstance()) == "pvp" then
+        print("|cff55ccffBGT debug|r", event, arg1, arg2 or "")
+    end
+    if db and event:find("^CHAT_MSG") and (forcedBG or select(2, IsInInstance()) == "pvp") then
+        LogMsg(event, arg1, arg2)
+    end
+    if event == "ADDON_LOADED" then
+        if arg1 ~= ADDON then return end
+        InitDB()
+        local f = db.frame
+        frame:SetSize(f.w, f.h)
+        frame:ClearAllPoints()
+        frame:SetPoint(f.point, UIParent, f.relPoint or f.point, f.x, f.y)
+        frame:SetBackdropColor(0, 0, 0, db.alpha)
+        frame:SetBackdropBorderColor(0.6, 0.6, 0.6, 1)
+        ApplyAppearance()
+        PlaceMinimap()
+        mm:SetShown(db.showMinimap)
+        UpdateTitle()
+        if db.shown then frame:Show() end
+    elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
+        if db then DetectBG() end
+    elseif event == "CHAT_MSG_BG_SYSTEM_ALLIANCE" then
+        OnBGMessage(arg1, "Alliance")
+    elseif event == "CHAT_MSG_BG_SYSTEM_HORDE" then
+        OnBGMessage(arg1, "Horde")
+    elseif event == "CHAT_MSG_MONSTER_YELL" or event == "CHAT_MSG_MONSTER_SAY"
+        or event == "CHAT_MSG_MONSTER_EMOTE" or event == "CHAT_MSG_RAID_BOSS_EMOTE" then
+        OnBGMessage(arg1, nil, arg2 or "")
+    elseif event == "CHAT_MSG_BG_SYSTEM_NEUTRAL" then
+        OnBGMessage(arg1, nil)
+    elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
+        OnCombatLog()
+    end   -- any other event is ignored on purpose
+end)
+
+------------------------------------------------------------
+-- Slash commands
+------------------------------------------------------------
+SLASH_BGTIMERS1 = "/bgt"
+SLASH_BGTIMERS2 = "/bgtimers"
+SlashCmdList["BGTIMERS"] = function(input)
+    local cmd, arg = (input or ""):lower():match("^(%S*)%s*(%S*)")
+    if cmd == "" or cmd == "toggle" then
+        frame:SetShown(not frame:IsShown())
+    elseif cmd == "config" or cmd == "options" or cmd == "settings" then
+        ToggleConfig()
+    elseif cmd == "debug" then
+        debugOn = not debugOn
+        print("|cff55ccffBG Timers:|r debug " .. (debugOn and "ON - battleground chat lines will be printed" or "OFF"))
+    elseif cmd == "map" then
+        local lms = ReadLandmarks()
+        print("|cff55ccffBG Timers:|r map markers (" .. #lms .. "):")
+        for _, lm in ipairs(lms) do
+            local kind = "base"
+            for _, o in ipairs(AV_OBJ) do if lm.name:lower():find(o[1]:lower(), 1, true) then kind = o[2] end end
+            local st, who = Classify(curBG or "", kind, lm)
+            print(string.format("  #%d %s | %s | icon %s | read as: %s", lm.i, lm.name, lm.desc, tostring(lm.tex), st and (st .. (who and (" " .. who) or "")) or "unknown"))
+        end
+        local n = 0
+        for _, L in pairs(db.learned or {}) do for _ in pairs(L) do n = n + 1 end end
+        print("  learned icon meanings: " .. n)
+    elseif cmd == "status" then
+        local P = function(x) print("  " .. x) end
+        print("|cff55ccffBG Timers status:|r")
+        P("battleground: " .. (curBG and DEFS[curBG].name or "none") .. (forcedBG and " (forced)" or ""))
+        P("match start: " .. (matchStart and string.format("seen via %s, %d:%02d ago", startSrc,
+            floor((GetTime() - matchStart) / 60), floor((GetTime() - matchStart) % 60)) or "not seen (clock falls back to time since you entered)"))
+        local n, s2 = 0, 0
+        for _, t in pairs(timers) do n = n + 1; if t.static then s2 = s2 + 1 end end
+        P(string.format("rows: %d (%d owned/destroyed)", n, s2))
+        local lms = ReadLandmarks()
+        local learned = 0
+        for _, L in pairs(db.learned or {}) do for _ in pairs(L) do learned = learned + 1 end end
+        P(string.format("map markers: %d, learned icon meanings: %d", #lms, learned))
+        local si = scoreInfo
+        P(string.format("score text read: Alliance %s, Horde %s", tostring(si.Alliance.res or si.Alliance.reinf or si.Alliance.flags or "no"),
+            tostring(si.Horde.res or si.Horde.reinf or si.Horde.flags or "no")))
+        P(string.format("saved messages: %d (use /bgt log), matches in history: %d", #db.log, #db.history))
+        P("player side: " .. tostring(MySide()) .. ", result recorded: " .. tostring(matchOver))
+    elseif cmd == "log" then
+        if arg == "clear" then
+            wipe(db.log)
+            print("|cff55ccffBG Timers:|r message log cleared")
+        elseif arg == "chat" then
+            local text = Snapshot()
+            print("|cff55ccffBG Timers log:|r")
+            for line in (text .. "\n"):gmatch("(.-)\n") do print("  " .. line) end
+        else
+            ShowLog()
+        end
+    elseif cmd == "probe" then
+        print("|cff55ccffBG Timers probe:|r")
+        for _, l in ipairs(ProbeLines()) do print("  " .. l) end
+    elseif cmd == "scores" then
+        print("|cff55ccffBG Timers:|r score text the game reports:")
+        for _, str in ipairs(CollectStrings()) do print("  " .. str) end
+        local p = ParseScores(CollectStrings())
+        for _, side in ipairs({ "Alliance", "Horde" }) do
+            local q = p[side]
+            print(string.format("  read as %s: resources %s/%s, bases %s, reinforcements %s, flags %s", side,
+                tostring(q.res), tostring(q.max), tostring(q.bases), tostring(q.reinf), tostring(q.flags)))
+        end
+    elseif cmd == "layout" then
+        if arg == "detailed" or arg == "compact" then
+            db.layout = arg
+            ApplyAppearance()
+            print("|cff55ccffBG Timers:|r layout: " .. arg)
+        else
+            print("|cff55ccffBG Timers:|r use /bgt layout compact | detailed")
+        end
+    elseif cmd == "score" and arg == "flip" then
+        db.barFlip = not db.barFlip
+        print("|cff55ccffBG Timers:|r score bar: " .. (db.barFlip and "left = Horde, right = Alliance" or "left = Alliance, right = Horde"))
+    elseif cmd == "score" then
+        local a, h = (input or ""):match("^%s*%S+%s+(%d+)%s+(%d+)")
+        if curBG ~= "ab" then
+            print("|cff55ccffBG Timers:|r /bgt score only applies in Arathi Basin")
+        elseif a then
+            abEst.Alliance, abEst.Horde = min(AB_WIN, tonumber(a)), min(AB_WIN, tonumber(h))
+            tallyOn, lastTally = true, GetTime()
+            print(string.format("|cff55ccffBG Timers:|r score set to Alliance %d, Horde %d - the estimate continues from here", abEst.Alliance, abEst.Horde))
+        else
+            print("|cff55ccffBG Timers:|r use /bgt score <alliance points> <horde points>, for example /bgt score 1200 800")
+        end
+    elseif cmd == "lock" then
+        db.clickThrough = not db.clickThrough
+        ApplyAppearance()
+        print("|cff55ccffBG Timers:|r click-through " .. (db.clickThrough and "ON (type /bgt lock again, or use the minimap icon, to turn it off)" or "OFF"))
+    elseif cmd == "history" then
+        if arg == "clear" then
+            db.history = {}
+            print("|cff55ccffBG Timers:|r history cleared")
+        else
+            local H, tot = db.history or {}, {}
+            for _, h in ipairs(H) do
+                tot[h.bg] = tot[h.bg] or { win = 0, loss = 0, other = 0 }
+                local k = (h.result == "win" or h.result == "loss") and h.result or "other"
+                tot[h.bg][k] = tot[h.bg][k] + 1
+            end
+            print("|cff55ccffBG Timers history:|r " .. #H .. " matches")
+            for _, id in ipairs(ORDER) do
+                local t2 = tot[id]
+                if t2 then print(string.format("  %s: %d won, %d lost%s", DEFS[id].name, t2.win, t2.loss,
+                    t2.other > 0 and (", " .. t2.other .. " unfinished/unknown") or "")) end
+            end
+            for i = max(1, #H - 9), #H do
+                local h = H[i]
+                print(string.format("  %s  %s  %s  %s  (taken: %d yours / %d theirs)",
+                    (date and h.date and h.date > 0) and date("%m/%d %H:%M", h.date) or "-", DEFS[h.bg].name,
+                    h.result, Fmt(h.duration), h.ours or 0, h.theirs or 0))
+            end
+        end
+    elseif cmd == "auras" then
+        print("|cff55ccffBG Timers:|r your current buffs (name, seconds left):")
+        for i = 1, 40 do
+            local name, _, _, _, _, expires = UnitAura and UnitAura("player", i, "HELPFUL")
+            if not name then break end
+            print("  " .. name .. "  " .. ((expires and expires > 0) and floor(expires - GetTime() + 0.5) or 0))
+        end
+    elseif cmd == "sound" then
+        local kinds = SOUND_KINDS
+        local i = 0
+        print("|cff55ccffBG Timers:|r playing test sounds: " .. table.concat(SOUND_KINDS, ", "))
+        local was = db.sound
+        db.sound = true
+        local function nextOne()
+            i = i + 1
+            if kinds[i] then
+                print("  " .. kinds[i])
+                Alert(kinds[i])
+                if C_Timer and C_Timer.After then C_Timer.After(1.5, nextOne) end
+            else
+                db.sound = was
+            end
+        end
+        nextOne()
+    elseif cmd == "clear" then
+        if arg == "all" then wipe(timers) else ClearAll() end
+    elseif cmd == "reset" then
+        BGTimersDB = nil
+        ReloadUI()
+    elseif cmd == "bg" then
+        if arg == "" or arg == "auto" then
+            forcedBG = nil
+        elseif arg == "off" or DEFS[arg] then
+            forcedBG = arg
+        else
+            print("|cff55ccffBG Timers:|r use /bgt bg wsg | ab | av | off | auto")
+            return
+        end
+        DetectBG()
+    elseif cmd == "test" then
+        local now = GetTime()
+        local function T(key, label, icon, dur, elapsed, color, o)
+            o = o or {}
+            o.key, o.label, o.icon, o.color = key, label, icon, color
+            o.start, o.duration = now - (elapsed or 0), dur
+            timers[key] = o
+        end
+        local function Own(obj, kind, who, extra)
+            local o = { static = true, owner = who, text = who:upper(), section = KIND_SECTION[kind], order = AV_ORDER[obj] or 99 }
+            if extra then for k, v in pairs(extra) do o[k] = v end end
+            timers["o:" .. obj] = { key = "o:" .. obj, label = obj, icon = ICON[kind], color = FC(who), start = now, duration = 0 }
+            for k, v in pairs(o) do timers["o:" .. obj][k] = v end
+        end
+        local function Cap(obj, kind, capturer, owner, elapsed, verb)
+            T("o:" .. obj, obj .. " - " .. capturer .. verb, ICON[kind], 240, elapsed, FC(capturer),
+                { section = KIND_SECTION[kind], order = AV_ORDER[obj] or 99, owner = owner, capturer = capturer, fillUp = true })
+        end
+        -- Graveyards
+        Own("Stormpike Aid Station", "graveyard", "Alliance")
+        Cap("Snowfall Graveyard", "graveyard", "Alliance", "Horde", 100, " capturing")
+        Cap("Iceblood Graveyard", "graveyard", "Horde", nil, 40, " capturing")
+        Own("Frostwolf Graveyard", "graveyard", "Horde")
+        -- Bunkers / towers
+        Cap("Dun Baldar North Bunker", "bunker", "Horde", "Alliance", 150, " attacking")
+        Own("Icewing Bunker", "bunker", "Alliance")
+        timers["o:Stonehearth Bunker"] = { key = "o:Stonehearth Bunker", label = "Stonehearth Bunker", icon = ICON.bunker,
+            color = COLOR.destroyed, start = now, duration = 0, static = true, destroyed = true, text = "DESTROYED",
+            section = "bunkers", order = AV_ORDER["Stonehearth Bunker"] }
+        Cap("Iceblood Tower", "tower", "Alliance", "Horde", 215, " attacking")
+        Own("Tower Point", "tower", "Horde")
+        -- Bosses
+        timers["boss:Drek'Thar"] = { key = "boss:Drek'Thar", label = "Drek'Thar ENGAGED", icon = ICON.boss,
+            color = COLOR.Horde, start = now - 75, duration = 0, up = true, engaged = true, owner = "Horde",
+            section = "bosses", order = BOSS_ORDER["Drek'Thar"], expireAt = now + 120, flashUntil = now + 10 }
+        T("boss:Vanndar Stormpike", "Vanndar Stormpike yelled (unconfirmed)", ICON.boss, 20, 0, COLOR.Alliance,
+            { dim = true, owner = "Alliance", section = "bosses", order = BOSS_ORDER["Vanndar Stormpike"] })
+        print("|cff55ccffBG Timers:|r sample Alterac Valley rows added. Shift-click Clear (or /bgt clear all) removes them.")
+    else
+        print("|cff55ccffBG Timers commands:|r")
+        print("  /bgt - show/hide window")
+        print("  /bgt config - settings")
+        print("  /bgt clear - clear countdowns (keeps owned/destroyed rows); /bgt clear all clears everything")
+        print("  /bgt test - add sample timers to preview the window")
+        print("  /bgt bg wsg|ab|av|off|auto - force a battleground (for testing)")
+        print("  /bgt sound - play each alert sound once to test them")
+        print("  /bgt status - what the addon currently sees (start source, rows, scores)")
+        print("  /bgt log chat - print that snapshot into chat instead of a window")
+        print("  /bgt probe - show which map and score functions this client has (for troubleshooting)")
+        print("  /bgt log - copyable snapshot of messages, markers and buffs (send to Claude when something is wrong)")
+        print("  /bgt history - win/loss record; /bgt history clear")
+        print("  /bgt scores - show the score text the game reports")
+        print("  /bgt score flip - swap which side of the top score bar is Alliance")
+        print("  /bgt score <alliance> <horde> - set the Arathi Basin score estimate from what you see")
+        print("  /bgt lock - toggle click-through (mouse ignores the window)")
+        print("  /bgt layout compact|detailed - row style")
+        print("  /bgt map - list the map markers the game reports (for troubleshooting)")
+        print("  /bgt auras - list your buffs and time left (to find the start-countdown buff)")
+        print("  /bgt debug - print raw battleground chat lines (to diagnose missing timers)")
+        print("  /bgt reset - wipe all saved settings and reload")
+    end
+end
