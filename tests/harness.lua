@@ -217,24 +217,18 @@ check(held and held.h < 18 and held.slim.shown and pl(held.slim.text) == "Tower 
 check(live and live.h == 20 and not live.slim.shown, "capture stays a full row")
 check(pl(find("o:Stonehearth Bunker").slim.text) == "Stonehearth Bunker  destroyed", "destroyed slim row says so")
 db.slim = false; ADV(1); check(find("o:Tower Point").h == 20, "slim rows can be turned off"); db.slim = true
--- chat lines and tooltips
+-- tooltips
 local E = {}
 for _, e in ipairs(BGT.list()) do if not e.header then E[e.key] = e end end
-local line = X.ChatLine(E["o:Iceblood Tower"])
-check(line:match("^Iceblood Tower falls to Alliance in %d+:%d%d$") ~= nil, "tower chat line (" .. line .. ")")
-check(X.ChatLine(E["o:Snowfall Graveyard"]):match("^Snowfall GY goes to Alliance in ") ~= nil, "graveyard chat line")
-check(X.ChatLine(E["o:Tower Point"]) == "Tower Point: held by Horde", "held chat line")
-check(X.ChatLine(E["boss:Drek'Thar"]) == "Drek'Thar engaged (64%)", "boss chat line")
 local head, lines = X.RowTip(E["o:Iceblood Tower"], NOW)
 check(head == "Iceblood Tower" and lines[1] == "Alliance attacking" and lines[2] == "Held by Horde", "capture tooltip")
 check(lines[#lines] == "Source: battleground message", "tooltip names the source")
-local sent = {}
-SendChatMessage = function(m, ch) sent[#sent + 1] = ch .. ":" .. m end
+local sent = 0
+SendChatMessage = function() sent = sent + 1 end
 local r = find("o:Tower Point")
-r.scripts.OnMouseUp(r, "LeftButton"); check(#sent == 0, "plain click posts nothing")
 IsShiftKeyDown = function() return true end
-r.scripts.OnMouseUp(r, "LeftButton"); r.scripts.OnMouseUp(r, "LeftButton")
-check(#sent == 1 and sent[1] == "INSTANCE_CHAT:Tower Point: held by Horde", "shift-click posts once")
+r.scripts.OnMouseUp(r, "LeftButton")
+check(sent == 0 and X.PostChat == nil and X.ChatLine == nil, "shift-click posts nothing")
 IsShiftKeyDown = function() return false end
 r.scripts.OnEnter(r); ADV(1); r.scripts.OnLeave(r)
 check(r.entry ~= nil, "row hover works")
@@ -265,5 +259,17 @@ IsInInstance = function() return true, "pvp" end; zone = "Warsong Gulch"; fire("
 check(BGTimersFrame.shown, "window shows on entering")
 db.autoHide = false; IsInInstance = function() return false, "none" end; zone = "Stormwind City"; fire("ZONE_CHANGED_NEW_AREA")
 check(BGTimersFrame.shown, "auto hide can be turned off")
-local before = #sent; X.PostChat("x"); check(#sent == before, "nothing is posted outside a battleground")
+-- hidden chat text
+IsInInstance = function() return true, "pvp" end; zone = "Alterac Valley"; fire("ZONE_CHANGED_NEW_AREA")
+local before = 0; for _ in pairs(T) do before = before + 1 end
+local ok = pcall(function()
+    fire("CHAT_MSG_BG_SYSTEM_ALLIANCE", SECRET, SECRET)
+    fire("CHAT_MSG_MONSTER_YELL", SECRET, SECRET)
+    fire("CHAT_MSG_MONSTER_YELL", "Something loud!", SECRET)
+end)
+local after = 0; for _ in pairs(T) do after = after + 1 end
+check(ok and before == after, "hidden chat text is skipped without error")
+local combat = false
+for _, f in ipairs(frames) do if f.events.COMBAT_LOG_EVENT_UNFILTERED then combat = true end end
+check(not combat, "combat log is never registered")
 print("FAILS: " .. fails)

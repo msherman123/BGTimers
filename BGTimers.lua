@@ -30,7 +30,7 @@ local startSrc = "none"              -- how we learned the match start (for /bgt
 local stats = { ours = 0, theirs = 0 }   -- objectives/flags taken by each side this match
 local matchOver = false              -- result already recorded
 local attackUntil, attackText = 0, nil   -- one of OUR objectives is under attack (minimap pulse)
-local lastAnnounce = {}
+
 local nextScore = 0
 local abEst = { Alliance = 0, Horde = 0 }   -- Arathi Basin: score estimated from the bases each side holds
 local tallyOn, lastTally = false, 0          -- true once we saw the match start and have tracked it since
@@ -189,7 +189,6 @@ local function InitDB()
     if db.combatMini == nil then db.combatMini = false end
     db.theme = db.theme or 1
     if db.banner == nil then db.banner = true end
-    if db.announce == nil then db.announce = false end
     if db.clickThrough == nil then db.clickThrough = false end
     db.minimapAngle = db.minimapAngle or 215
     db.frame = db.frame or { point = "CENTER", relPoint = "CENTER", x = 0, y = 0, w = 290, h = 260 }
@@ -422,7 +421,14 @@ local function LogMsg(event, text, sender)
         (event:gsub("^CHAT_MSG_", "")), tostring(sender or ""), tostring(text)))
 end
 
--- On-screen banner (+ sound, minimap pulse and optional battleground chat for attacks on us)
+local X = {}      -- helpers for chat, tooltips, slim rows and the score board
+
+-- The client can hide ("secret") text from addons; touching it raises an error
+function X.Hidden(v)
+    return (issecretvalue and issecretvalue(v)) and true or false
+end
+
+-- On-screen banner (+ sound and minimap pulse for attacks on us)
 local function Notify(text, who, soundKind)
     if not db then return end
     local c = FC(who)
@@ -432,13 +438,6 @@ local function Notify(text, who, soundKind)
     if soundKind then
         Alert(soundKind)
         attackUntil, attackText = GetTime() + 25, text
-        if db.announce and SendChatMessage and
-           (not lastAnnounce[text] or GetTime() - lastAnnounce[text] > 15) then
-            lastAnnounce[text] = GetTime()
-            if not pcall(SendChatMessage, text, "INSTANCE_CHAT") then
-                pcall(SendChatMessage, text, "BATTLEGROUND")
-            end
-        end
     end
 end
 
@@ -857,7 +856,7 @@ end
 
 -- Alterac Valley bosses. Two levels:
 --   "alerted"  a yell only (could be a reset or other chatter): dim row, no sound
---   "engaged"  fighting was seen (a unit we can look at, or the combat log): flash and sound
+--   "engaged"  fighting was seen (a unit we can look at): flash and sound
 -- Boss rows are colored by the boss's own side.
 local AV_GENERAL = { ["Vanndar Stormpike"] = true, ["Drek'Thar"] = true }
 
@@ -953,16 +952,6 @@ local function BossProbe()
     end
     return table.concat({ show("name", UnitName), show("combat", UnitAffectingCombat),
         show("health", UnitHealth), show("max", UnitHealthMax), show("dead", UnitIsDead) }, "  ")
-end
-
--- Combat log (only registered while in Alterac Valley): a boss dealing or taking damage
-local function OnCombatLog()
-    if curBG ~= "av" or not CombatLogGetCurrentEventInfo then return end
-    local _, sub, _, _, src, _, _, _, dst = CombatLogGetCurrentEventInfo()
-    local boss = (AV_BOSS[dst] and dst) or (AV_BOSS[src] and src)
-    if boss and (sub:find("_DAMAGE$") or sub:find("_MISSED$")) then
-        BossActivity(boss)
-    end
 end
 
 local function OnBGMessage(msg, eventFaction, sender)
@@ -1578,8 +1567,6 @@ local function SplitBanners(list)
     return out, bosses
 end
 
-local X = {}      -- helpers for tooltips, chat posting, slim rows and the score board
-
 do
 -- Arathi score board: needs both sides' scores
 function X.Board(list)
@@ -1600,30 +1587,6 @@ end
 local function FullName(e)
     return e.key:match("^boss:(.+)$") or e.label:match("^(.-) %- %a+ %a+ing$")
         or e.label:match("^(.-) %- in conflict$") or e.label:match("^(.-) %- contested$") or e.label
-end
-
--- One line for battleground chat (nil when there is nothing worth saying)
-function X.ChatLine(e)
-    if e.done or e.header then return nil end
-    local name = Words(e)
-    if e.key:match("^boss:") then
-        if e.engaged then return name .. " engaged" .. (e.hp and (" (" .. e.hp .. "%)") or "") end
-        return name .. " alerted (yell only)"
-    end
-    if e.section == "score" or e.key == "score" then return Plain(e.label .. ": " .. (e.text or "")) end
-    if e.conflict then return name .. ": in conflict" end
-    if e.static then
-        local word = OWNER_WORD[e.text]
-        if word == "destroyed" or word == "held" then return name .. ": " .. word end
-        if word then return name .. ": held by " .. word end
-        return Plain(name .. ": " .. (e.text or ""))
-    end
-    if e.up then return name .. ": " .. Fmt(e.rem) end
-    if e.capturer then
-        local goes = (e.section == "towers" or e.section == "bunkers") and " falls to " or " goes to "
-        return name .. goes .. e.capturer .. (e.approx and " in about " or " in ") .. Fmt(e.rem)
-    end
-    return Plain(name .. ": " .. Fmt(e.rem))
 end
 
 -- Tooltip for a row or banner: a title and a list of lines
@@ -1662,22 +1625,6 @@ function X.RowTip(e, now)
         add((e.up and "Running for " or "Time left ") .. Fmt(e.rem))
     end
     return FullName(e), lines
-end
-
--- Posting is only ever done from the player's own shift-click
-local lastPost = 0
-function X.PostChat(text)
-    if not text then return end
-    local say = "|cff55ccffBG Timers:|r "
-    if not (SendChatMessage and select(2, IsInInstance()) == "pvp") then
-        print(say .. "not in a battleground. Would post: " .. text)
-        return
-    end
-    if GetTime() - lastPost < 2 then return end
-    lastPost = GetTime()
-    if not pcall(SendChatMessage, text, "INSTANCE_CHAT") and not pcall(SendChatMessage, text, "BATTLEGROUND") then
-        print(say .. "this client did not allow posting: " .. text)
-    end
 end
 
 end
@@ -1947,15 +1894,12 @@ function X.ShowTip(self)
     GameTooltip:SetText(head)
     for _, l in ipairs(lines) do GameTooltip:AddLine(l, 0.9, 0.9, 0.9) end
     GameTooltip:AddLine("Right-click: clear", 0.6, 0.6, 0.6)
-    if X.ChatLine(e) then GameTooltip:AddLine("Shift-click: post to battleground chat", 0.6, 0.6, 0.6) end
     GameTooltip:Show()
 end
 
 local function ClickRow(self, button)
     if button == "RightButton" then
         ClearRowKey(self)
-    elseif button == "LeftButton" and IsShiftKeyDown and IsShiftKeyDown() and self.entry then
-        X.PostChat(X.ChatLine(self.entry))
     end
 end
 
@@ -2586,19 +2530,11 @@ function DetectBG()
         startSrc, matchOver, nextScore, attackUntil, attackText = "none", false, 0, 0, nil
         stats.ours, stats.theirs = 0, 0
         scoreInfo = { Alliance = { hist = {} }, Horde = { hist = {} } }
-        wipe(lastAnnounce)
         if id then LogLine("--- entered " .. DEFS[id].name .. " ---") end
         wipe(reported); reportedN = 0
         wipe(bossYellAt)
         wipe(bossLive)
         wsgScore.Alliance, wsgScore.Horde = 0, 0
-        if ev then   -- only listen to the combat log while in Alterac Valley
-            if id == "av" then
-                ev:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-            else
-                ev:UnregisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-            end
-        end
         if id == "av" then
             -- Everyone starts with their own side's bunkers/towers and two graveyards
             local start = {
@@ -2826,8 +2762,6 @@ local function BuildConfig()
         function(v) db.warn = v end)
     Check("On-screen banners for captures and attacks", function() return db.banner end,
         function(v) db.banner = v end)
-    Check("Announce attacks on my objectives in battleground chat", function() return db.announce end,
-        function(v) db.announce = v end)
     for _, kind in ipairs(SOUND_KINDS) do
         local fs = content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         fs:SetPoint("TOPLEFT", 4, cy - 4)
@@ -3191,6 +3125,20 @@ ev:RegisterEvent("CHAT_MSG_MONSTER_EMOTE")
 
 local debugOn = false
 ev:SetScript("OnEvent", function(_, event, arg1, arg2)
+    if event:find("^CHAT_MSG") then
+        if X.Hidden(arg1) then                 -- unreadable: note it and check the map soon instead
+            if db and curBG then
+                LogLine("--- " .. event:gsub("^CHAT_MSG_", "") .. ": text hidden by the client")
+                nextSync = min(nextSync, GetTime() + 1)
+                if not X.hiddenWarned then
+                    X.hiddenWarned = true
+                    print("|cff55ccffBG Timers:|r the client hid a battleground message; relying on the map for it.")
+                end
+            end
+            return
+        end
+        if X.Hidden(arg2) then arg2 = "" end
+    end
     if debugOn and event:find("^CHAT_MSG") and select(2, IsInInstance()) == "pvp" then
         print("|cff55ccffBGT debug|r", event, arg1, arg2 or "")
     end
@@ -3229,8 +3177,6 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
         end
     elseif event == "PLAYER_REGEN_ENABLED" then
         if db and db.combatSwitched then SetMini(false) end
-    elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
-        OnCombatLog()
     end   -- any other event is ignored on purpose
 end)
 

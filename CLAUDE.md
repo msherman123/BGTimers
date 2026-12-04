@@ -1,7 +1,7 @@
 # BG Timers - World of Warcraft "Forever" (Classic Era based) battleground timer addon
 
 Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~3600 lines) + `BGTimers/BGTimers.toc`.
-Current version: 1.8.0. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
+Current version: 1.8.2. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
 
 ## Folders and backup
 - **Edit here (main folder):** `D:\Projects\BGTimers`. `BGTimers.lua` and `BGTimers.toc` sit at the top level.
@@ -28,9 +28,14 @@ banners, themes, compact/detailed layout, mini view (`/bgt mini` or the -/+ head
   `db.miniFrame.h`.
 - **1.8.0**: full-view section headers are small gray titles with A/H/lost count chips; held objectives are slim dot rows (`db.slim`);
   AB has a two-color score board with winner time that replaces the two score rows when both scores are known; row/banner tooltips;
-  shift-click posts a line to battleground chat (only ever from a click); `db.autoHide` (on) hides on leaving a BG; `db.combatMini`
+  `db.autoHide` (on) hides on leaving a BG; `db.combatMini`
   (off) switches to mini in combat. Edge snapping was declined by the owner.
 - New helpers live in the table `X`: the main chunk is at Lua's 200-local limit, so add new things to a table, not new locals.
+- **No chat sending (1.8.2)**: the live client blocks addons from posting to battleground chat (owner saw "the client blocked
+  the addon from posting", and a pre-filled chat line would not send). Posting and the announce option were removed. Do not re-add.
+- **No combat log (1.8.2)**: Register/UnregisterEvent for it raised ADDON_ACTION_FORBIDDEN in the live client. Do not re-add.
+- Chat text can be "secret" (seen in BugGrabber, AV, 2026-11-29): `X.Hidden` skips it and brings the map read forward.
+  Never touch chat arguments before that check.
 - **Warsong Gulch**: flag return/respawn timers, capture score.
 - **Arathi Basin**: contested-base countdown (60s), base owners, Score section: real scores from the top status bar widget
   plus time-to-win using the rate for bases held (1->0.83/s, 2->1.11/s, 3->1.67/s, 4->3.33/s, 5->30/s; win at 2000).
@@ -38,7 +43,7 @@ banners, themes, compact/detailed layout, mini view (`/bgt mini` or the -/+ head
   `/bgt score flip` swaps which side of the bar is Alliance (assumed left = Alliance, UNVERIFIED), `/bgt score <a> <h>` sets a manual score.
 - **Alterac Valley**: graveyard/tower/bunker countdowns (300s default - the owner's server), mines, destroyed rows, boss rows.
   Bosses: a yell only gives a quiet "alerted" row; "engaged" needs the boss seen fighting (target, focus, mouseover, nameplate,
-  raid member's target, or combat log). Generals use the loud sound, captains a quieter one. Late join: state read from map area POIs.
+  raid member's target). Generals use the loud sound, captains a quieter one. Late join: state read from map area POIs.
 
 ## Architecture (BGTimers.lua)
 Locals at the top: `db, curBG, timers, dismissed, abOwner, avOwner, scoreInfo, abEst, seenState ...`.
@@ -73,8 +78,8 @@ Deliver builds as `BGTimers.zip` containing the `BGTimers/` folder (drop into `W
 3. Owner mentioned "some minor issues with timers showing up" and graveyard timers not inline with the real capture (fixed the 240s->300s default); details not collected yet.
 4. Eye of the Storm not implemented (unknown whether Forever has it).
 5. Boss detection by sight is UNVERIFIED in the live client (values may be hidden). Ask for `/bgt boss` while targeting a fighting
-   boss, and `/bgt log chat` after a pull to get the real yell wording. The combat log is probably blocked on this client.
+   boss, and `/bgt log chat` after a pull to get the real yell wording.
 6. Diagnostic commands for the owner: `/bgt probe`, `/bgt log`, `/bgt log chat`, `/bgt status`, `/bgt map`, `/bgt debug`, `/bgt test`, `/bgt boss`.
 7. The 1.7.0 look has not been seen in the real client (including the gear icon texture `Interface\Buttons\UI-OptionsButton`).
-8. UNVERIFIED in the live client: whether addons may post to battleground chat on shift-click, StatusBar reverse fill
+8. UNVERIFIED in the live client: StatusBar reverse fill
    (Horde side of the AB board), and tooltips.
