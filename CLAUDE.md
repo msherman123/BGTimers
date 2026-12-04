@@ -1,7 +1,7 @@
 # BG Timers - World of Warcraft "Forever" (Classic Era based) battleground timer addon
 
 Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~2600 lines) + `BGTimers/BGTimers.toc`.
-Current version: 1.4.3. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
+Current version: 1.5.0. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
 
 ## Folders and backup
 - **Edit here (live addon, working copy):** `C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns\BGTimers`
@@ -18,14 +18,15 @@ Current version: 1.4.3. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (hel
 
 ## What it does
 Small resizable window with sections, icons, clearable rows, per-BG and per-timer settings, minimap clock icon, sounds,
-banners, themes, compact/detailed layout, match history, message log.
+banners, themes, compact/detailed layout, mini view (`/bgt mini` or the -/+ header button), match history, message log.
 - **Warsong Gulch**: flag return/respawn timers, capture score.
 - **Arathi Basin**: contested-base countdown (60s), base owners, Score section: real scores from the top status bar widget
   plus time-to-win using the rate for bases held (1->0.83/s, 2->1.11/s, 3->1.67/s, 4->3.33/s, 5->30/s; win at 2000).
   Fallbacks: tally estimated from bases held since match start (shown with "~"), or rates only when joined late.
   `/bgt score flip` swaps which side of the bar is Alliance (assumed left = Alliance, UNVERIFIED), `/bgt score <a> <h>` sets a manual score.
 - **Alterac Valley**: graveyard/tower/bunker countdowns (300s default - the owner's server), mines, destroyed rows, boss rows.
-  A boss yell is treated as "engaged" (combat log only sees nearby fights). Late join: state read from map area POIs.
+  Bosses: a yell only gives a quiet "yelled?" row; "ENGAGED" needs the boss seen fighting (target, focus, mouseover, nameplate,
+  raid member's target, or combat log). Generals use the loud sound, captains a quieter one. Late join: state read from map area POIs.
 
 ## Architecture (BGTimers.lua)
 Locals at the top: `db, curBG, timers, dismissed, abOwner, avOwner, scoreInfo, abEst, seenState ...`.
@@ -46,14 +47,12 @@ Keys: `b:<base>` (AB), `o:<objective>` (AV), `boss:<name>`, `score:<side>`.
 - Real-client behavior of several guesses is still unverified (see Open items).
 
 ## Testing
-Lua is tested with a mocked WoW API in Python (lupa):
+LuaJIT with a fake WoW API (covers boss detection and the mini view only):
 ```
-pip install -r requirements.txt
-python3 tests/test_bgt.py        # prints PASS/FAIL per check, ends with "FAILS: n"
+luajit tests/harness.lua "C:/Program Files (x86)/World of Warcraft/_forever_/Interface/AddOns/BGTimers/BGTimers.lua"
 ```
-The harness appends a hook that exposes locals (`BGT = {timers, Tick, list=BuildList, ...}`), mocks `GetTime` with `ADV(seconds)`, and uses
-helpers `fresh(zone)`, `ev(lua, event, ...)`, `slash(lua, cmd)`, `entries(lua)`. When behavior intentionally changes, update the matching tests.
-Also syntax-check with Lua 5.1: `from lupa.lua51 import LuaRuntime` and `loadstring(source)`.
+Prints PASS/FAIL per check and ends with "FAILS: n". Add checks for new features.
+The older Python (lupa) suite (`tests/test_bgt.py`, `requirements.txt`) is not in this folder, and Python was not found on this PC.
 Deliver builds as `BGTimers.zip` containing the `BGTimers/` folder (drop into `World of Warcraft/_classic_era_/Interface/AddOns/`).
 
 ## Open items / unverified
@@ -61,5 +60,7 @@ Deliver builds as `BGTimers.zip` containing the `BGTimers/` folder (drop into `W
 2. AB score bar side order (left = Alliance) unconfirmed; base counts from widget 1645 not yet used.
 3. Owner mentioned "some minor issues with timers showing up" and graveyard timers not inline with the real capture (fixed the 240s->300s default); details not collected yet.
 4. Eye of the Storm not implemented (unknown whether Forever has it).
-5. Boss rows: a yell now counts as engaged; resets/mid-fight yells can cause false rows.
-6. Diagnostic commands for the owner: `/bgt probe`, `/bgt log`, `/bgt log chat`, `/bgt status`, `/bgt map`, `/bgt debug`, `/bgt test`.
+5. Boss detection by sight is UNVERIFIED in the live client (values may be hidden). Ask for `/bgt boss` while targeting a fighting
+   boss, and `/bgt log chat` after a pull to get the real yell wording. The combat log is probably blocked on this client.
+6. Diagnostic commands for the owner: `/bgt probe`, `/bgt log`, `/bgt log chat`, `/bgt status`, `/bgt map`, `/bgt debug`, `/bgt test`, `/bgt boss`.
+7. The mini view has not been seen in the real client.

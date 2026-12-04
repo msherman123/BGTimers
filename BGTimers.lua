@@ -187,6 +187,8 @@ local function InitDB()
     if db.clickThrough == nil then db.clickThrough = false end
     db.minimapAngle = db.minimapAngle or 215
     db.frame = db.frame or { point = "CENTER", relPoint = "CENTER", x = 0, y = 0, w = 290, h = 260 }
+    if db.mini == nil then db.mini = false end
+    db.miniFrame = db.miniFrame or { w = 230, h = 170 }
     db.bgs = db.bgs or {}
     for _, id in ipairs(ORDER) do
         db.bgs[id] = db.bgs[id] or {}
@@ -296,17 +298,17 @@ end
 -- Fallback sound ids tried (in order) if the chosen sound does not play
 local SOUNDS = {
     capture = { 878, 8959 }, flag = { 3175, 8959 }, boss = { 8959 },
-    warn = { 12867, 8960 }, attack = { 8959 },
+    warn = { 12867, 8960 }, attack = { 8959 }, captain = { 8960 },
 }
 -- Choosable alert sounds (Settings cycles through these)
 local SOUND_PRESETS = {
     { "Quest list complete", 878 }, { "Level up", 888 }, { "Map ping", 3175 },
     { "Raid warning", 8959 }, { "Ready check", 8960 }, { "Alarm clock", 12867 },
 }
-local SOUND_DEFAULT = { capture = 1, flag = 3, boss = 4, warn = 6, attack = 4 }
-local SOUND_KINDS = { "capture", "flag", "boss", "warn", "attack" }
+local SOUND_DEFAULT = { capture = 1, flag = 3, boss = 4, captain = 5, warn = 6, attack = 4 }
+local SOUND_KINDS = { "capture", "flag", "boss", "captain", "warn", "attack" }
 local SOUND_LABEL = {
-    capture = "Captured / destroyed", flag = "Flag picked up", boss = "Boss engaged",
+    capture = "Captured / destroyed", flag = "Flag picked up", boss = "General engaged", captain = "Captain engaged",
     warn = "10-second warning", attack = "Your objective attacked",
 }
 
@@ -831,34 +833,104 @@ local function ParseSeconds(m)
     return found and total or nil
 end
 
--- Alterac Valley bosses. A boss yell is taken as the boss being engaged (the combat log
--- only sees fights near the player). Combat seen later keeps the row alive.
+-- Alterac Valley bosses. Two levels:
+--   "yelled?"  a yell only (could be a reset or other chatter): dim row, no sound
+--   "ENGAGED"  fighting was seen (a unit we can look at, or the combat log): flash and sound
 -- Boss rows are colored by the boss's own side.
-local function BossActivity(name)
+local AV_GENERAL = { ["Vanndar Stormpike"] = true, ["Drek'Thar"] = true }
+
+local function BossActivity(name, hp)
     local now = GetTime()
     local last = bossLive[name]
     bossLive[name] = now
     local key = "boss:" .. name
     local stay = GetDuration("av", "avBoss")
-    if last and now - last < 30 then          -- same fight, already announced
-        local t = timers[key]
-        if t and t.engaged then t.expireAt = now + stay end
+    local t = timers[key]
+    if t and t.engaged then                   -- same fight, already announced
+        t.expireAt = now + stay
+        if hp then t.hp, t.hpAt = hp, now end
         return
     end
+    if last and now - last < 30 then return end   -- row was cleared by hand during this fight
     ClearTimer(key)
+    local general = AV_GENERAL[name]
     AddTimer("avBoss", key, name .. " ENGAGED", ICON.boss, 0, FC(AV_BOSS[name]), {
         up = true, engaged = true, owner = AV_BOSS[name], section = "bosses", order = BOSS_ORDER[name],
-        expireAt = now + stay, flashUntil = now + 10,
+        expireAt = now + stay, flashUntil = now + (general and 15 or 4), hp = hp, hpAt = hp and now,
     })
-    Alert("boss")
+    if timers[key] then
+        LogLine("--- boss engaged: " .. name)
+        Alert(general and "boss" or "captain")
+    end
 end
 
 local function BossYelled(name)
     local now = GetTime()
-    local lastYell = bossYellAt[name]
     bossYellAt[name] = now
-    if lastYell and now - lastYell < 30 then return end   -- yell chatter, ignore
-    BossActivity(name)                                    -- a yell is taken as the boss being engaged
+    local key = "boss:" .. name
+    local stay = GetDuration("av", "avBoss")
+    local t = timers[key]
+    if t then                                  -- every yell keeps an existing row alive
+        t.expireAt = now + stay
+        return
+    end
+    AddTimer("avBoss", key, name .. " yelled?", ICON.boss, 0, FC(AV_BOSS[name]), {
+        up = true, dim = true, owner = AV_BOSS[name], section = "bosses", order = BOSS_ORDER[name],
+        expireAt = now + stay,
+    })
+end
+
+-- Looking at the boss: our own target, nameplates, and what raid members are targeting.
+-- UNVERIFIED on the real client: it may hide these values ("secret"), in which case
+-- nothing is detected this way. Every read is protected for that reason.
+local SIGHT_UNITS = { "target", "focus", "mouseover" }
+for i = 1, 40 do SIGHT_UNITS[#SIGHT_UNITS + 1] = "raid" .. i .. "target" end
+for i = 1, 40 do SIGHT_UNITS[#SIGHT_UNITS + 1] = "nameplate" .. i end
+
+local function Readable(fn, unit)
+    if not fn then return nil end
+    local ok, v = pcall(fn, unit)
+    if not ok or (issecretvalue and issecretvalue(v)) then return nil end
+    return v
+end
+
+local function BossName(unit)
+    local n = Readable(UnitName, unit)
+    return (type(n) == "string" and AV_BOSS[n]) and n or nil
+end
+
+local function ScanBosses()
+    local done = {}
+    for _, unit in ipairs(SIGHT_UNITS) do
+        local name = BossName(unit)
+        if name and not done[name] then
+            if Readable(UnitIsDead, unit) == true then
+                done[name] = true
+                ClearTimer("boss:" .. name)
+            elseif Readable(UnitAffectingCombat, unit) == true then
+                done[name] = true
+                local cur, top = Readable(UnitHealth, unit), Readable(UnitHealthMax, unit)
+                local hp
+                if type(cur) == "number" and type(top) == "number" and top > 0 then
+                    hp = ceil(cur / top * 100)
+                end
+                BossActivity(name, hp)
+            end
+        end
+    end
+end
+
+-- /bgt boss: what the client lets us read about the current target
+local function BossProbe()
+    local function show(label, fn)
+        if not fn then return label .. "=missing" end
+        local ok, v = pcall(fn, "target")
+        if not ok then return label .. "=error" end
+        if issecretvalue and issecretvalue(v) then return label .. "=hidden" end
+        return label .. "=" .. tostring(v)
+    end
+    return table.concat({ show("name", UnitName), show("combat", UnitAffectingCombat),
+        show("health", UnitHealth), show("max", UnitHealthMax), show("dead", UnitIsDead) }, "  ")
 end
 
 -- Combat log (only registered while in Alterac Valley): a boss dealing or taking damage
@@ -993,7 +1065,7 @@ local function OnBGMessage(msg, eventFaction, sender)
 
     ----------------------------------------------------------
     elseif curBG == "av" then
-        -- Boss yells (unconfirmed until the combat log shows the boss fighting)
+        -- Boss yells (unconfirmed until the boss is seen fighting)
         if sender then
             local trusted = sender:lower():find("herald", 1, true) ~= nil   -- the AV announcer
             for name in pairs(AV_BOSS) do
@@ -1094,8 +1166,14 @@ local function PreparationLeft()
     return nil
 end
 
+local nextBossScan = 0
 local function Tick()
     local now = GetTime()
+
+    if curBG == "av" and now >= nextBossScan and db.bgs.av.enabled then
+        nextBossScan = now + 0.5
+        ScanBosses()
+    end
 
     -- Second source for the start time: the game's own Preparation buff. Works even if you
     -- zoned in after the countdown messages were announced.
@@ -1168,6 +1246,9 @@ local function BuildList()
         elseif t.up then
             e.up, e.rem, e.dur = true, now - t.start, 1
             e.conflict, e.text = t.conflict, t.text
+            e.engaged = t.engaged
+            -- health only while someone can still see the boss (test rows have no hpAt)
+            if not t.hpAt or now - t.hpAt < 3 then e.hp = t.hp end
             entries[#entries + 1] = e
         else
             local rem = t.start + t.duration - now
@@ -1296,6 +1377,91 @@ local function BuildList()
 end
 
 ------------------------------------------------------------
+-- Mini view: the same entries, one line each, no section headers
+------------------------------------------------------------
+local MINI_BOSS = {
+    ["Vanndar Stormpike"] = "VANNDAR", ["Drek'Thar"] = "DREK'THAR",
+    ["Captain Balinda Stonehearth"] = "Balinda", ["Captain Galvangar"] = "Galvangar",
+}
+
+local function MiniLabel(e)
+    local boss = e.key:match("^boss:(.+)$")
+    if boss and MINI_BOSS[boss] then
+        return e.engaged and ("!! " .. MINI_BOSS[boss] .. " ENGAGED") or (MINI_BOSS[boss] .. " yelled?")
+    end
+    if e.key:sub(1, 6) == "score:" then return e.label end
+    if e.key == "score" then return "Caps" end
+    local s = e.label:gsub(" %- %a+ %a+ing$", ""):gsub(" %- contested$", "")
+    s = s:gsub("Graveyard", "GY"):gsub("Dun Baldar", "DB"):gsub("Aid Station", "Aid")
+    return s
+end
+
+-- Order: engaged bosses, other bosses, countdowns (soonest first), other live rows, scores.
+-- Owned and destroyed objectives are reduced to summary counts at the bottom.
+local function MiniList(list)
+    local live, held = {}, {}
+    for _, e in ipairs(list) do
+        if not e.header then
+            local rank
+            if e.section == "bosses" then
+                rank = e.engaged and 1 or 2
+            elseif e.key == "matchTime" or e.key == "timeLimit" then
+                rank = nil                       -- match time is shown in the title instead
+            elseif e.key == "score" or e.section == "score" then
+                rank = 5
+            elseif e.static then
+                if e.flash then rank = 4 end     -- just captured or destroyed: show it briefly
+                local g = (e.section == "bunkers" or e.section == "towers") and "Towers"
+                    or (e.section == "graveyards" and "GYs") or (e.section == "bases" and "Bases")
+                if g then
+                    local h = held[g] or { Alliance = 0, Horde = 0, lost = 0 }
+                    held[g] = h
+                    if e.destroyed then h.lost = h.lost + 1
+                    elseif h[e.owner] then h[e.owner] = h[e.owner] + 1 end
+                end
+            elseif e.up then
+                rank = 4
+            else
+                rank = 3
+            end
+            if rank then
+                local c = {}
+                for k, v in pairs(e) do c[k] = v end
+                c.label, c.rank, c.sub = MiniLabel(e), rank, nil
+                live[#live + 1] = c
+            end
+        end
+    end
+    table.sort(live, function(a, b)
+        if a.rank ~= b.rank then return a.rank < b.rank end
+        if a.rank == 3 and a.rem ~= b.rem then return a.rem < b.rem end
+        if a.order ~= b.order then return a.order < b.order end
+        return a.key < b.key
+    end)
+    for _, g in ipairs({ "Towers", "GYs", "Bases" }) do
+        local h = held[g]
+        if h then
+            live[#live + 1] = {
+                key = "sum:" .. g, virtual = true, static = true, summary = true, label = g,
+                icon = (g == "Towers" and ICON.tower) or (g == "GYs" and ICON.graveyard) or ICON.flagA,
+                color = COLOR.panel, rem = 0, dur = 1,
+                text = string.format("|cff%sA %d|r  |cff%sH %d|r%s", Hex(COLOR.Alliance), h.Alliance,
+                    Hex(COLOR.Horde), h.Horde, h.lost > 0 and ("  lost " .. h.lost) or ""),
+            }
+        end
+    end
+    return live
+end
+
+local function MiniTitle(list)
+    if not curBG then return "BG Timers" end
+    for _, e in ipairs(list) do
+        if e.key == "matchTime" then return curBG:upper() .. "  " .. Fmt(e.rem) end
+    end
+    return curBG:upper()
+end
+
+------------------------------------------------------------
 -- Main window
 ------------------------------------------------------------
 local ROW_H, GAP, HEADER_H = 20, 2, 24
@@ -1320,10 +1486,14 @@ frame:SetBackdrop({
 })
 frame:Hide()
 
+-- The full and mini views share a position but remember their own size
+local function SizeStore() return db.mini and db.miniFrame or db.frame end
+
 local function SaveFrame()
     local point, _, relPoint, x, y = frame:GetPoint()
     db.frame.point, db.frame.relPoint, db.frame.x, db.frame.y = point, relPoint, x, y
-    db.frame.w, db.frame.h = frame:GetWidth(), frame:GetHeight()
+    local s = SizeStore()
+    s.w, s.h = frame:GetWidth(), frame:GetHeight()
 end
 
 frame:SetScript("OnDragStart", function(self)
@@ -1373,7 +1543,32 @@ clearBtn:SetScript("OnEnter", function(self)
 end)
 clearBtn:SetScript("OnLeave", GameTooltip_Hide)
 
-title:SetPoint("RIGHT", clearBtn, "LEFT", -4, 0)
+-- "-" switches to the mini view, "+" back to the full window
+local miniBtn = SmallButton("-", 20)
+local SetMini   -- defined after ApplyAppearance
+miniBtn:SetScript("OnClick", function() SetMini(not db.mini) end)
+miniBtn:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:SetText(db.mini and "Full view" or "Mini view")
+    GameTooltip:Show()
+end)
+miniBtn:SetScript("OnLeave", GameTooltip_Hide)
+
+local function LayoutHeader()
+    local mini = db and db.mini
+    miniBtn:SetText(mini and "+" or "-")
+    miniBtn:ClearAllPoints()
+    if mini then
+        clearBtn:Hide(); cfgBtn:Hide()
+        miniBtn:SetPoint("RIGHT", closeBtn, "LEFT", -2, 0)
+    else
+        clearBtn:Show(); cfgBtn:Show()
+        miniBtn:SetPoint("RIGHT", clearBtn, "LEFT", -2, 0)
+    end
+    title:ClearAllPoints()
+    title:SetPoint("TOPLEFT", 8, -7)
+    title:SetPoint("RIGHT", miniBtn, "LEFT", -4, 0)
+end
 
 local function UpdateTitle()
     if curBG then
@@ -1430,7 +1625,7 @@ end
 
 -- Position everything inside one row for the current layout (compact / detailed) and font size
 local function LayoutRow(r)
-    local detailed = db and db.layout == "detailed"
+    local detailed = db and db.layout == "detailed" and not db.mini
     local isz = detailed and 24 or (ROW_H - 2)
     local fs = (db and db.fontSize) or 11
     local font = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
@@ -1440,6 +1635,7 @@ local function LayoutRow(r)
     r.icon:SetPoint("TOPLEFT", 1, detailed and -3 or -1)
     r.clear:ClearAllPoints()
     r.clear:SetPoint("TOPRIGHT", -2, detailed and -2 or -3)
+    r.clear:SetWidth((db and db.mini) and 1 or 14)   -- mini rows have no x (right-click still clears)
     r.bar:ClearAllPoints()
     r.bar:SetPoint("TOPLEFT", r.icon, "TOPRIGHT", 2, detailed and 2 or -1)
     r.bar:SetPoint("TOPRIGHT", r.clear, "TOPLEFT", -2, 1)
@@ -1550,10 +1746,12 @@ local function DrawRow(r, e, now)
 
     r:SetHeight(ROW_H)
     r.hdr:Hide(); r.hdrCount:Hide(); r.hdrLine:Hide()
-    r.icon:Show(); r.clear:Show(); r.bar:Show()
+    r.icon:Show(); r.bar:Show()
+    if db.mini then r.clear:Hide() else r.clear:Show() end
+    if e.summary then r.key = nil end
     r.icon:SetTexture(e.icon)
     r.name:SetText(e.label)
-    if db.layout == "detailed" and e.sub then
+    if db.layout == "detailed" and not db.mini and e.sub then
         r.sub:SetText(e.sub); r.sub:Show()
     else
         r.sub:Hide()
@@ -1593,7 +1791,12 @@ local function DrawRow(r, e, now)
     elseif e.up then
         r.bar:SetValue(1)
         r.bar:SetStatusBarColor(c[1], c[2], c[3], 0.85 * a)
-        r.time:SetText(Fmt(e.rem))
+        if e.hp then
+            r.bar:SetValue(max(0, min(1, e.hp / 100)))   -- an engaged boss shows its health
+            r.time:SetText(e.hp .. "%")
+        else
+            r.time:SetText(Fmt(e.rem))
+        end
     else
         local v = max(0, min(1, e.rem / e.dur))
         r.bar:SetValue(e.fillUp and (1 - v) or v)     -- captures fill up, other timers drain
@@ -1622,7 +1825,8 @@ end
 -- Apply look-and-feel settings: colors, layout, bar style, scale, click-through
 ApplyAppearance = function()
     ApplyTheme(db.theme or 1)
-    ROW_H = (db.layout == "detailed") and 32 or 20
+    ROW_H = (db.mini and 18) or (db.layout == "detailed" and 32) or 20
+    LayoutHeader()
     for _, r in ipairs(rows) do LayoutRow(r) end
     frame:SetScale(db.scale or 1)
     local mouse = not db.clickThrough
@@ -1632,8 +1836,31 @@ ApplyAppearance = function()
     closeBtn:EnableMouse(mouse); cfgBtn:EnableMouse(mouse); clearBtn:EnableMouse(mouse); grip:EnableMouse(mouse)
 end
 
+SetMini = function(on)
+    on = on and true or false
+    if on == db.mini then return end
+    local left, top = frame:GetLeft(), frame:GetTop()
+    local s = SizeStore()
+    s.w, s.h = frame:GetWidth(), frame:GetHeight()
+    db.mini = on
+    s = SizeStore()
+    frame:SetSize(s.w, s.h)
+    if left and top then            -- keep the top-left corner where it was
+        frame:ClearAllPoints()
+        frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
+        SaveFrame()
+    end
+    scroll = 1
+    ApplyAppearance()
+    UpdateTitle()
+end
+
 local function Refresh()
     local list = BuildList()
+    if db.mini then
+        title:SetText(MiniTitle(list))
+        list = MiniList(list)
+    end
     local n, now = #list, GetTime()
     local avail = frame:GetHeight() - HEADER_H - 16
 
@@ -1681,7 +1908,7 @@ local function Refresh()
     for i = scroll + shown, n do if not list[i].header then below = below + 1 end end
     if above + below > 0 then
         moreText:SetText((above > 0 and ("+" .. above .. " above  ") or "") ..
-            (below > 0 and ("+" .. below .. " below") or "") .. " (mouse wheel)")
+            (below > 0 and ("+" .. below .. " below") or "") .. (db.mini and "" or " (mouse wheel)"))
     else
         moreText:SetText("")
     end
@@ -2002,6 +2229,9 @@ local function BuildConfig()
 
     cy = cy - 6
     Heading("Look")
+    Check("Mini view (small, live timers and summary counts)",
+        function() return db.mini end,
+        function(v) SetMini(v) end)
     Check("Detailed rows (taller, with a status line under each bar)",
         function() return db.layout == "detailed" end,
         function(v) db.layout = v and "detailed" or "compact"; ApplyAppearance() end)
@@ -2344,7 +2574,8 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
         if arg1 ~= ADDON then return end
         InitDB()
         local f = db.frame
-        frame:SetSize(f.w, f.h)
+        local s = db.mini and db.miniFrame or f
+        frame:SetSize(s.w, s.h)
         frame:ClearAllPoints()
         frame:SetPoint(f.point, UIParent, f.relPoint or f.point, f.x, f.y)
         frame:SetBackdropColor(0, 0, 0, db.alpha)
@@ -2445,6 +2676,13 @@ SlashCmdList["BGTIMERS"] = function(input)
         else
             print("|cff55ccffBG Timers:|r use /bgt layout compact | detailed")
         end
+    elseif cmd == "mini" then
+        SetMini(not db.mini)
+        frame:Show()
+        print("|cff55ccffBG Timers:|r mini view " .. (db.mini and "on" or "off"))
+    elseif cmd == "boss" then
+        print("|cff55ccffBG Timers:|r target: " .. BossProbe())
+        LogLine("boss probe: " .. BossProbe())
     elseif cmd == "score" and arg == "flip" then
         db.barFlip = not db.barFlip
         print("|cff55ccffBG Timers:|r score bar: " .. (db.barFlip and "left = Horde, right = Alliance" or "left = Alliance, right = Horde"))
@@ -2560,9 +2798,10 @@ SlashCmdList["BGTIMERS"] = function(input)
         -- Bosses
         timers["boss:Drek'Thar"] = { key = "boss:Drek'Thar", label = "Drek'Thar ENGAGED", icon = ICON.boss,
             color = COLOR.Horde, start = now - 75, duration = 0, up = true, engaged = true, owner = "Horde",
-            section = "bosses", order = BOSS_ORDER["Drek'Thar"], expireAt = now + 120, flashUntil = now + 10 }
-        T("boss:Vanndar Stormpike", "Vanndar Stormpike yelled (unconfirmed)", ICON.boss, 20, 0, COLOR.Alliance,
-            { dim = true, owner = "Alliance", section = "bosses", order = BOSS_ORDER["Vanndar Stormpike"] })
+            section = "bosses", order = BOSS_ORDER["Drek'Thar"], expireAt = now + 120, flashUntil = now + 10, hp = 64 }
+        timers["boss:Vanndar Stormpike"] = { key = "boss:Vanndar Stormpike", label = "Vanndar Stormpike yelled?",
+            icon = ICON.boss, color = COLOR.Alliance, start = now, duration = 0, up = true, dim = true,
+            owner = "Alliance", section = "bosses", order = BOSS_ORDER["Vanndar Stormpike"], expireAt = now + 60 }
         print("|cff55ccffBG Timers:|r sample Alterac Valley rows added. Shift-click Clear (or /bgt clear all) removes them.")
     else
         print("|cff55ccffBG Timers commands:|r")
@@ -2582,6 +2821,8 @@ SlashCmdList["BGTIMERS"] = function(input)
         print("  /bgt score <alliance> <horde> - set the Arathi Basin score estimate from what you see")
         print("  /bgt lock - toggle click-through (mouse ignores the window)")
         print("  /bgt layout compact|detailed - row style")
+        print("  /bgt mini - switch the mini view on/off")
+        print("  /bgt boss - show what the game lets us read about your target (use on a boss)")
         print("  /bgt map - list the map markers the game reports (for troubleshooting)")
         print("  /bgt auras - list your buffs and time left (to find the start-countdown buff)")
         print("  /bgt debug - print raw battleground chat lines (to diagnose missing timers)")
