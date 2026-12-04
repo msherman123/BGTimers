@@ -2,7 +2,7 @@
 ## Title: BG Timers
 ## Notes: Battleground timers (tower/graveyard/base captures, flag timers, match clock) in a small resizable window.
 ## Author: Michael
-## Version: 1.6.0
+## Version: 1.7.0
 ## SavedVariables: BGTimersDB
 ## IconTexture: Interface\Icons\INV_Misc_PocketWatch_01
 

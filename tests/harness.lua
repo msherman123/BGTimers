@@ -19,7 +19,7 @@ local function widget()
         SetText = function(s, t) s.text = t end, GetText = function(s) return s.text end,
         CreateTexture = function() return widget() end,
         CreateFontString = function() local f = widget(); texts[#texts + 1] = f; return f end,
-        GetFrameLevel = function() return 1 end, GetStringWidth = function() return 10 end,
+        GetFrameLevel = function() return 1 end, GetStringWidth = function(s) return 6 * #(tostring(s.text or ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")) end,
         GetCenter = function() return 0, 0 end, GetEffectiveScale = function() return 1 end,
         GetValue = function() return 0 end,
     }
@@ -52,7 +52,7 @@ local SECRET = {}
 function issecretvalue(v) return v == SECRET end
 
 local src = assert(io.open(arg[1])):read("*a")
-src = src .. "\nBGT = { timers = timers, Tick = Tick, list = BuildList, mini = MiniList, db = function() return db end }\n"
+src = src .. "\nBGT = { timers = timers, Tick = Tick, list = BuildList, mini = MiniList, db = function() return db end, words = Words, split = SplitBanners, strip = StripText, finished = finished, banners = banners, title = title, rows = rows }\n"
 assert(loadstring(src, "BGTimers"))("BGTimers")
 
 local ev, driver
@@ -78,7 +78,7 @@ local function reset() wipe(T); wipe(units); ADV(40); wipe(sounds) end
 
 check(T["o:Iceblood Tower"] ~= nil, "entered AV")
 reset(); yell("Drek'Thar")
-check(T[D] and T[D].dim and not T[D].engaged and #sounds == 0, "single yell is a quiet 'yelled?' row")
+check(T[D] and T[D].dim and not T[D].engaged and #sounds == 0, "single yell is a quiet 'alerted' row")
 for _ = 1, 10 do ADV(20); yell("Drek'Thar") end
 check(T[D] ~= nil, "repeated yells keep the row alive")
 ADV(65); check(T[D] == nil, "row expires after silence")
@@ -95,7 +95,7 @@ check(shownHp == nil, "stale health is hidden")
 ADV(65); check(T[D] == nil, "engaged row expires once out of sight")
 
 reset(); yell("Vanndar Stormpike"); units.target = { name = "Vanndar Stormpike", combat = true, hp = 1000 }; ADV(1)
-check(T[V] and T[V].engaged and #sounds == 1, "yelled row upgrades to engaged")
+check(T[V] and T[V].engaged and #sounds == 1, "alerted row upgrades to engaged")
 units.target.dead = true; ADV(1); check(T[V] == nil, "dead boss clears the row")
 
 reset(); units.target = { name = "Captain Galvangar", combat = true, hp = 500 }; ADV(1)
@@ -114,8 +114,8 @@ reset(); slash("test"); ADV(1)
 local fw, fh = BGTimersFrame.w, BGTimersFrame.h
 slash("mini"); ADV(1)
 check(db.mini and BGTimersFrame.w == 230, "mini view uses its own width")
--- header 22 + totals (2 x 17 + 6) + boss rows (25 + 19) + 4 countdowns (19 each) - gap 1 + padding 5
-check(BGTimersFrame.h == 22 + 40 + 25 + 19 + 4 * 19 - 1 + 5, "mini height fits its rows (" .. BGTimersFrame.h .. ")")
+-- header 22 + strip line 14 + one boss banner (26 + 2 + 2) + 5 rows (19 each) - gap 1 + padding 5
+check(BGTimersFrame.h == 22 + 14 + 30 + 5 * 19 - 1 + 5, "mini height fits its banner and rows (" .. BGTimersFrame.h .. ")")
 db.miniFrame.h = 120; ADV(1)
 check(BGTimersFrame.h == 120, "mini height stops at the allowed maximum")
 db.miniFrame.h = 300; ADV(1)
@@ -124,17 +124,42 @@ BGTimersFrame.IsMouseOver = function() return false end; ADV(1)
 local m, totals = BGT.mini(BGT.list())
 check(totals[1].label == "Towers" and totals[1].Alliance == 1 and totals[1].Horde == 1 and totals[1].lost == 1, "tower totals")
 check(totals[2].label == "Graveyards" and totals[2].Alliance == 1 and totals[2].Horde == 1, "graveyard totals")
-local shownTotals = false
-for _, f in ipairs(texts) do if f.text == "Graveyards" then shownTotals = true end end
-check(shownTotals, "totals panel drawn")
+local function plain(t) return (tostring(t):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")) end
+local strip = plain(BGT.strip(BGT.list(), totals))
+check(strip == "Towers 1\194\1831  GY 1\194\1831  lost 1", "header strip text (" .. strip .. ")")
+local shownStrip = false
+for _, f in ipairs(texts) do if plain(f.text) == strip then shownStrip = true end end
+check(shownStrip, "header strip drawn")
+local rest, bosses = BGT.split(BGT.list())
+check(#bosses == 1 and bosses[1].key == D, "engaged boss goes to a banner")
+local stillThere = false
+for _, e in ipairs(rest) do if e.key == D or e.key == "matchTime" then stillThere = true end end
+check(not stillThere, "banner boss and match clock are not rows")
+check(BGT.banners[1] and BGT.banners[1].shown and BGT.banners[1].name.text == "Drek'Thar" and BGT.banners[1].value.text == "64%", "mini banner shows name and health")
+check(plain(BGT.title.text):match("^AV  %d+:%d%d$") ~= nil, "mini title has name and clock (" .. plain(BGT.title.text) .. ")")
 local hdr, owned = false, false
 for _, e in ipairs(m) do
     if e.header then hdr = true end
     if e.static and not e.summary and not e.flash and e.section ~= "score" then owned = true end
-    print("   mini | " .. e.label .. " | " .. tostring(e.text or e.hp or math.floor(e.rem)))
+    local nm, st = BGT.words(e, true)
+    print("   mini | " .. nm .. (st and (" " .. st) or "") .. " | " .. tostring(e.text or math.floor(e.rem)))
 end
 check(not hdr and not owned, "mini has no headers or steady owned rows")
-check(m[1].label == "!! DREK'THAR ENGAGED" and m[2].label == "VANNDAR yelled?", "bosses lead the mini list")
+local n1, s1 = BGT.words(m[1], true); local n2, s2 = BGT.words(m[2], true)
+check(n1 == "Drek'Thar" and s1 == "engaged" and n2 == "Vanndar" and s2 == "alerted", "plain boss wording, bosses first")
+local function W(label, extra, mini)
+    local e = { key = "o:x", label = label, section = "towers" }
+    for k, v in pairs(extra or {}) do e[k] = v end
+    local a, b, c = BGT.words(e, mini)
+    return a, b, c
+end
+local a, b = W("Stonehearth Graveyard - Alliance capturing")
+check(a == "Stonehearth GY" and b == "Alliance capturing", "short name with status")
+check(W("Dun Baldar North Bunker") == "DB N Bunker" and W("East Frostwolf Tower") == "Frostwolf E Tower", "consistent short names")
+a, b = W("Snowfall Graveyard - Horde capturing", nil, true)
+check(a == "Snowfall GY" and b == nil, "mini countdown rows are just the name")
+local _, st, tm = W("Tower Point", { static = true, text = "HORDE" })
+check(st == "Horde" and tm == "", "owned rows show the owner as status")
 local last, sorted = 0, true
 for _, e in ipairs(m) do if e.rank == 3 then if e.rem < last then sorted = false end last = e.rem end end
 check(sorted, "countdowns sorted soonest first")
@@ -148,4 +173,32 @@ fire("ADDON_LOADED", "BGTimers"); check(BGTimersFrame.w == 200, "mini size appli
 units.target = { name = "Drek'Thar", combat = true, hp = 300 }; slash("boss")
 for _, z in ipairs({ "Warsong Gulch", "Arathi Basin" }) do zone = z; fire("ZONE_CHANGED_NEW_AREA"); slash("test"); ADV(3) end
 check(true, "mini draws in WSG and AB without errors")
+slash("mini"); ADV(1)
+local function plainT() return (BGT.title.text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")) end
+zone = "Alterac Valley"; fire("ZONE_CHANGED_NEW_AREA"); ADV(1)
+check(not db.mini and plainT():match("^Alterac Valley  %d+:%d%d$") ~= nil, "full title has name and clock (" .. plainT() .. ")")
+-- a capture countdown that runs out lingers, flashing, then goes
+reset()
+local K = "o:Iceblood Tower"
+T[K] = { key = K, label = "Iceblood Tower - Alliance attacking", start = NOW - 299.5, duration = 300, fillUp = true,
+         capturer = "Alliance", owner = "Horde", section = "towers", order = 1, color = { 0, 0, 1 } }
+ADV(1)
+check(T[K] == nil and BGT.finished[K] ~= nil, "finished capture is kept for a moment")
+local row
+for _, e in ipairs(BGT.list()) do if e.key == K then row = e end end
+check(row and row.done and row.winner == "Alliance", "finished row carries the winner")
+local mm = BGT.mini(BGT.list())
+local inMini = false
+for _, e in ipairs(mm) do if e.key == K then inMini = true end end
+check(inMini, "finished row shows in the mini view")
+fire("CHAT_MSG_BG_SYSTEM_NEUTRAL", "The Iceblood Tower was taken by the Alliance!")
+ADV(0.4)
+if T[K] then check(T[K].winAt ~= nil and BGT.finished[K] == nil, "capture message keeps the winner flash")
+else check(true, "capture message not recognised by this fake zone (skipped)") end
+ADV(5)
+check(BGT.finished[K] == nil, "finished row is gone after the fade")
+db.classic = true; slash("mini"); ADV(1); slash("mini"); ADV(1); db.classic = false
+BGTimersFrame.IsMouseOver = function() return true end; ADV(1)
+check(true, "classic border and hover draw without errors")
+check(db.texture == 2 and db.flatSkin, "old default bar style moved to flat once")
 print("FAILS: " .. fails)

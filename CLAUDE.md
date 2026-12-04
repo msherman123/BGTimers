@@ -1,7 +1,7 @@
 # BG Timers - World of Warcraft "Forever" (Classic Era based) battleground timer addon
 
-Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~2600 lines) + `BGTimers/BGTimers.toc`.
-Current version: 1.6.0. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
+Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~3300 lines) + `BGTimers/BGTimers.toc`.
+Current version: 1.7.0. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
 
 ## Folders and backup
 - **Edit here (main folder):** `D:\Projects\BGTimers`. `BGTimers.lua` and `BGTimers.toc` sit at the top level.
@@ -20,15 +20,19 @@ Current version: 1.6.0. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (hel
 ## What it does
 Small resizable window with sections, icons, clearable rows, per-BG and per-timer settings, minimap clock icon, sounds,
 banners, themes, compact/detailed layout, mini view (`/bgt mini` or the -/+ header button), match history, message log.
-- **Mini view style** (the full window is deliberately unchanged): flat buttons shown on mouseover, dark rows with a faction stripe
-  and muted fill, fixed timer column, totals panel on top, window shrinks to fit up to `db.miniFrame.h`.
+- **Look (1.7.0, both views)**: flat dark panel with 1px border (`db.classic` restores the old full-window border); header with
+  BG name + match clock and a score/totals strip (second line if it does not fit); `clear`, gear, `-`/`+`, `x` buttons and the resize
+  grip only on mouseover; engaged bosses are pinned banners with health bar and pulsing border; rows have faction stripe, name, gray
+  status word, fixed timer column; soft color at 30s, yellow pulse at 10s; a finished capture lingers 3s flashing the winner's color
+  (`finished` table). Short names and wording live in `ShortName`/`Words`. Mini view: no section headers, shrinks to fit up to
+  `db.miniFrame.h`.
 - **Warsong Gulch**: flag return/respawn timers, capture score.
 - **Arathi Basin**: contested-base countdown (60s), base owners, Score section: real scores from the top status bar widget
   plus time-to-win using the rate for bases held (1->0.83/s, 2->1.11/s, 3->1.67/s, 4->3.33/s, 5->30/s; win at 2000).
   Fallbacks: tally estimated from bases held since match start (shown with "~"), or rates only when joined late.
   `/bgt score flip` swaps which side of the bar is Alliance (assumed left = Alliance, UNVERIFIED), `/bgt score <a> <h>` sets a manual score.
 - **Alterac Valley**: graveyard/tower/bunker countdowns (300s default - the owner's server), mines, destroyed rows, boss rows.
-  Bosses: a yell only gives a quiet "yelled?" row; "ENGAGED" needs the boss seen fighting (target, focus, mouseover, nameplate,
+  Bosses: a yell only gives a quiet "alerted" row; "engaged" needs the boss seen fighting (target, focus, mouseover, nameplate,
   raid member's target, or combat log). Generals use the loud sound, captains a quieter one. Late join: state read from map area POIs.
 
 ## Architecture (BGTimers.lua)
@@ -50,7 +54,7 @@ Keys: `b:<base>` (AB), `o:<objective>` (AV), `boss:<name>`, `score:<side>`.
 - Real-client behavior of several guesses is still unverified (see Open items).
 
 ## Testing
-LuaJIT with a fake WoW API (covers boss detection and the mini view only):
+LuaJIT with a fake WoW API (covers boss detection, the mini view, header strip, banners, wording and finished captures):
 ```
 luajit tests/harness.lua BGTimers.lua
 ```
@@ -66,4 +70,6 @@ Deliver builds as `BGTimers.zip` containing the `BGTimers/` folder (drop into `W
 5. Boss detection by sight is UNVERIFIED in the live client (values may be hidden). Ask for `/bgt boss` while targeting a fighting
    boss, and `/bgt log chat` after a pull to get the real yell wording. The combat log is probably blocked on this client.
 6. Diagnostic commands for the owner: `/bgt probe`, `/bgt log`, `/bgt log chat`, `/bgt status`, `/bgt map`, `/bgt debug`, `/bgt test`, `/bgt boss`.
-7. The mini view has not been seen in the real client.
+7. The 1.7.0 look has not been seen in the real client (including the gear icon texture `Interface\Buttons\UI-OptionsButton`).
+8. Offered but not built: redesign items 7-13 (quiet section headers with chips, slim held rows, AB score strip with winner time,
+   row tooltips, shift-click to post to BG chat, auto hide/mini in combat, edge snapping).

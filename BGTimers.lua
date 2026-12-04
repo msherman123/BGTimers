@@ -180,7 +180,10 @@ local function InitDB()
     db.layout = db.layout or "compact"
     db.scale = db.scale or 1
     db.fontSize = db.fontSize or 11
-    db.texture = db.texture or 1
+    db.texture = db.texture or 2
+    -- 1.7.0 flat look: move the old default bar style to Flat, once
+    if not db.flatSkin then db.flatSkin = true; if db.texture == 1 then db.texture = 2 end end
+    if db.classic == nil then db.classic = false end
     db.theme = db.theme or 1
     if db.banner == nil then db.banner = true end
     if db.announce == nil then db.announce = false end
@@ -337,11 +340,25 @@ local function Flash(key, tid)
     end
 end
 
+-- Captures that just ran out stay on screen for a moment, flashing the winner's color
+local finished = {}       -- key -> { at, winner, label, icon, section, order }
+local WIN_SHOW = 3
+
+-- Flash a row in the winner's color
+local function Won(key, who)
+    local t = timers[key]
+    if t and who then t.winAt, t.winner = GetTime(), who end
+end
+
 -- The single row for an object it is owned by `who`: a solid bar in that side's color
 local function OwnedRow(tid, key, label, icon, who, section, order)
+    local old = timers[key]
+    local fought = finished[key] or (old and (old.fillUp or old.conflict))
+    finished[key] = nil
     ClearTimer(key)
     AddTimer(tid, key, label, icon, 0, FC(who),
         { static = true, owner = who, text = who and who:upper() or "HELD", section = section, order = order })
+    if fought then Won(key, who) end
 end
 
 -- Tell the user (once per message, max 6 per battleground) about a battleground message that
@@ -836,8 +853,8 @@ local function ParseSeconds(m)
 end
 
 -- Alterac Valley bosses. Two levels:
---   "yelled?"  a yell only (could be a reset or other chatter): dim row, no sound
---   "ENGAGED"  fighting was seen (a unit we can look at, or the combat log): flash and sound
+--   "alerted"  a yell only (could be a reset or other chatter): dim row, no sound
+--   "engaged"  fighting was seen (a unit we can look at, or the combat log): flash and sound
 -- Boss rows are colored by the boss's own side.
 local AV_GENERAL = { ["Vanndar Stormpike"] = true, ["Drek'Thar"] = true }
 
@@ -856,7 +873,7 @@ local function BossActivity(name, hp)
     if last and now - last < 30 then return end   -- row was cleared by hand during this fight
     ClearTimer(key)
     local general = AV_GENERAL[name]
-    AddTimer("avBoss", key, name .. " ENGAGED", ICON.boss, 0, FC(AV_BOSS[name]), {
+    AddTimer("avBoss", key, name .. " engaged", ICON.boss, 0, FC(AV_BOSS[name]), {
         up = true, engaged = true, owner = AV_BOSS[name], section = "bosses", order = BOSS_ORDER[name],
         expireAt = now + stay, flashUntil = now + (general and 15 or 4), hp = hp, hpAt = hp and now,
     })
@@ -876,7 +893,7 @@ local function BossYelled(name)
         t.expireAt = now + stay
         return
     end
-    AddTimer("avBoss", key, name .. " yelled?", ICON.boss, 0, FC(AV_BOSS[name]), {
+    AddTimer("avBoss", key, name .. " alerted", ICON.boss, 0, FC(AV_BOSS[name]), {
         up = true, dim = true, owner = AV_BOSS[name], section = "bosses", order = BOSS_ORDER[name],
         expireAt = now + stay,
     })
@@ -1129,6 +1146,8 @@ local function OnBGMessage(msg, eventFaction, sender)
             Learn(obj, kind, "destroyed", nil)
             AddTimer("avStatus", key, obj, icon, 0, COLOR.destroyed,
                 { static = true, destroyed = true, text = "DESTROYED", section = section, order = order })
+            finished[key] = nil
+            Won(key, who)
             Flash(key, "avTaken")
             Alert("capture")
             CountCapture(who)
@@ -1213,6 +1232,10 @@ local function Tick()
         end
     end
 
+    for key, f in pairs(finished) do
+        if timers[key] or now - f.at >= WIN_SHOW then finished[key] = nil end
+    end
+
     for key, t in pairs(timers) do
         if t.expireAt and now > t.expireAt then
             timers[key] = nil
@@ -1220,6 +1243,10 @@ local function Tick()
             local rem = t.start + t.duration - now
             if rem <= 0 then
                 if key == "battleStart" then SetStart("countdown ended"); prepSeen = false end
+                if t.fillUp and t.capturer then
+                    finished[key] = { at = now, winner = t.capturer, label = t.label, icon = t.icon,
+                        section = t.section, order = t.order }
+                end
                 timers[key] = nil
             elseif db.warn and rem <= 10 and not t.warned and not t.dim and t.duration > 15 then
                 t.warned = true
@@ -1241,6 +1268,7 @@ local function BuildList()
             owner = t.owner, capturer = t.capturer, destroyed = t.destroyed, dim = t.dim,
             flash = (t.flashUntil and t.flashUntil > now) and true or false,
             sub = SubText(t),
+            flashUntil = t.flashUntil, winAt = t.winAt, winner = t.winner,
         }
         if t.static then
             e.static, e.text, e.rem, e.dur = true, t.text, 0, 1
@@ -1261,6 +1289,17 @@ local function BuildList()
         end
     end
 
+    for key, f in pairs(finished) do
+        local age = now - f.at
+        if not timers[key] and age < WIN_SHOW then
+            entries[#entries + 1] = {
+                key = key, label = f.label, icon = f.icon, color = FC(f.winner), section = f.section or "match",
+                order = f.order or 50, done = true, winAt = f.at, winner = f.winner, rem = 0, dur = 1,
+                fade = min(1, (WIN_SHOW - age) / 1.5),
+            }
+        end
+    end
+
     if curBG and db.bgs[curBG].enabled then
         if curBG == "wsg" and not dismissed.score and GetCfg("wsg", "score").enabled then
             local a, h = wsgScore.Alliance, wsgScore.Horde
@@ -1268,6 +1307,7 @@ local function BuildList()
                 entries[#entries + 1] = {
                     key = "score", virtual = true, static = true, label = "Flag captures",
                     icon = ICON.flagA, color = COLOR.panel, rem = 0, dur = 1, section = "match", order = 0,
+                    caps = { a, h },
                     text = string.format("|cff%sAlliance %d|r   |cff%sHorde %d|r",
                         Hex(COLOR.Alliance), a, Hex(COLOR.Horde), h),
                 }
@@ -1307,7 +1347,8 @@ local function BuildList()
                             key = key, virtual = true, progress = true, frac = frac, label = label,
                             icon = (side == "Alliance") and ICON.flagA or ICON.flagH, color = FC(side),
                             rem = 0, dur = 1, section = "score", order = (side == "Alliance") and 1 or 2,
-                            text = text, sub = sub,
+                            text = text, sub = sub, side = side, approx = not real,
+                            score = (real and si.res) or (tallyOn and floor(abEst[side])) or nil,
                         }
                         if eta and (not bestEta or eta < bestEta) then bestSide, bestEta = side, eta end
                     end
@@ -1381,21 +1422,38 @@ end
 ------------------------------------------------------------
 -- Mini view: the same entries, one line each, no section headers
 ------------------------------------------------------------
-local MINI_BOSS = {
-    ["Vanndar Stormpike"] = "VANNDAR", ["Drek'Thar"] = "DREK'THAR",
+local BOSS_SHORT = {
+    ["Vanndar Stormpike"] = "Vanndar", ["Drek'Thar"] = "Drek'Thar",
     ["Captain Balinda Stonehearth"] = "Balinda", ["Captain Galvangar"] = "Galvangar",
 }
+local OWNER_WORD = { ALLIANCE = "Alliance", HORDE = "Horde", DESTROYED = "destroyed", HELD = "held" }
 
-local function MiniLabel(e)
-    local boss = e.key:match("^boss:(.+)$")
-    if boss and MINI_BOSS[boss] then
-        return e.engaged and ("!! " .. MINI_BOSS[boss] .. " ENGAGED") or (MINI_BOSS[boss] .. " yelled?")
-    end
-    if e.key:sub(1, 6) == "score:" then return e.label end
-    if e.key == "score" then return "Caps" end
-    local s = e.label:gsub(" %- %a+ %a+ing$", ""):gsub(" %- contested$", "")
-    s = s:gsub("Graveyard", "GY"):gsub("Dun Baldar", "DB"):gsub("Aid Station", "Aid")
+local function ShortName(s)
+    s = s:gsub("^East Frostwolf Tower", "Frostwolf E Tower"):gsub("^West Frostwolf Tower", "Frostwolf W Tower")
+    s = s:gsub("Dun Baldar North", "DB N"):gsub("Dun Baldar South", "DB S")
+    s = s:gsub("Graveyard", "GY"):gsub("Aid Station", "Aid"):gsub("Relief Hut", "Hut")
     return s
+end
+
+-- What a row says: its name, a quieter status word (or nil), and a timer text override
+local function Words(e, mini)
+    local boss = e.key:match("^boss:(.+)$")
+    if boss then return BOSS_SHORT[boss] or boss, e.engaged and "engaged" or "alerted" end
+    if e.section == "score" or e.key == "score" then return e.label end
+    local name, status, timeText = e.label, nil, nil
+    local base, side, verb = name:match("^(.-) %- (%a+) (%a+ing)$")
+    if base then
+        name, status = base, side .. " " .. verb
+    else
+        base = name:match("^(.-) %- in conflict$") or name:match("^(.-) %- contested$")
+        if base then name, status = base, "in conflict" end
+    end
+    if e.static and OWNER_WORD[e.text] then status, timeText = OWNER_WORD[e.text], "" end
+    if e.conflict then status, timeText = "in conflict", "" end
+    if e.done then status = "done" end
+    -- the mini view keeps countdown rows to the name alone
+    if mini and not (e.static or e.conflict or e.done) then status = nil end
+    return ShortName(name), status, timeText
 end
 
 -- Order: engaged bosses, other bosses, countdowns (soonest first), other live rows, scores.
@@ -1405,14 +1463,19 @@ local function MiniList(list)
     for _, e in ipairs(list) do
         if not e.header then
             local rank
-            if e.section == "bosses" then
+            if e.done then
+                rank = 4                         -- a countdown that just ran out
+            elseif e.section == "bosses" then
                 rank = e.engaged and 1 or 2
             elseif e.key == "matchTime" or e.key == "timeLimit" then
                 rank = nil                       -- match time is shown in the title instead
-            elseif e.key == "score" or e.section == "score" then
+            elseif e.key == "score" then
+                rank = nil                       -- flag captures are in the header strip
+            elseif e.section == "score" then
                 rank = 5
             elseif e.static then
-                if e.flash then rank = 4 end     -- just captured or destroyed: show it briefly
+                local won = e.winAt and GetTime() - e.winAt < WIN_SHOW
+                if e.flash or won then rank = 4 end     -- just captured or destroyed: show it briefly
                 local g = (e.section == "bunkers" or e.section == "towers") and "Towers"
                     or (e.section == "graveyards" and "GYs") or (e.section == "bases" and "Bases")
                 if g then
@@ -1429,7 +1492,11 @@ local function MiniList(list)
             if rank then
                 local c = {}
                 for k, v in pairs(e) do c[k] = v end
-                c.label, c.rank, c.sub = MiniLabel(e), rank, nil
+                c.rank, c.sub = rank, nil
+                if e.static and rank == 4 then   -- fade out over the last second
+                    local last = max(e.flashUntil or 0, e.winAt and (e.winAt + WIN_SHOW) or 0)
+                    c.fade = max(0.15, min(1, last - GetTime()))
+                end
                 live[#live + 1] = c
             end
         end
@@ -1451,12 +1518,58 @@ local function MiniList(list)
     return live, totals
 end
 
-local function MiniTitle(list)
+local function HeaderTitle(list, mini)
     if not curBG then return "BG Timers" end
+    local name = mini and curBG:upper() or DEFS[curBG].name
     for _, e in ipairs(list) do
-        if e.key == "matchTime" then return curBG:upper() .. "  |cffffffff" .. Fmt(e.rem) .. "|r" end
+        if e.key == "matchTime" then return name .. "  |cffbbbbbb" .. Fmt(e.rem) .. "|r" end
     end
-    return curBG:upper()
+    return name
+end
+
+-- Faction-colored text, lightened so it reads on the dark header
+local function Tint(who, text)
+    local c = COLOR[who]
+    return "|cff" .. Hex({ 0.4 + c[1] * 0.6, 0.4 + c[2] * 0.6, 0.4 + c[3] * 0.6 }) .. text .. "|r"
+end
+local function Pair(a, b) return Tint("Alliance", a) .. "\194\183" .. Tint("Horde", b) end
+
+-- Short summary for the header: flag captures, base scores, or what each side holds
+local function StripText(list, totals)
+    local score, approx = {}, false
+    for _, e in ipairs(list) do
+        if e.caps then return "Caps " .. Pair(e.caps[1], e.caps[2]) end
+        if e.score then score[e.side] = e.score; approx = approx or e.approx end
+    end
+    if score.Alliance and score.Horde then
+        return "Score " .. (approx and "~" or "") .. Pair(score.Alliance, score.Horde)
+    end
+    local parts, lost = {}, 0
+    for _, t in ipairs(totals or {}) do
+        parts[#parts + 1] = (t.label == "Graveyards" and "GY" or t.label) .. " " .. Pair(t.Alliance, t.Horde)
+        lost = lost + t.lost
+    end
+    if lost > 0 then parts[#parts + 1] = "|cff999999lost " .. lost .. "|r" end
+    return table.concat(parts, "  ")
+end
+
+-- Engaged bosses are drawn as banners above the rows; the match clock lives in the header.
+-- Returns the remaining rows (without headers that lost all their rows) and the banners.
+local function SplitBanners(list)
+    local bosses, rest = {}, {}
+    for _, e in ipairs(list) do
+        if e.engaged then bosses[#bosses + 1] = e
+        elseif e.key ~= "matchTime" then rest[#rest + 1] = e end
+    end
+    local out = {}
+    for i, e in ipairs(rest) do
+        if not e.header or (rest[i + 1] and not rest[i + 1].header) then out[#out + 1] = e end
+    end
+    table.sort(bosses, function(a, b)
+        if a.order ~= b.order then return a.order < b.order end
+        return a.key < b.key
+    end)
+    return out, bosses
 end
 
 ------------------------------------------------------------
@@ -1508,108 +1621,88 @@ end)
 frame:SetScript("OnShow", function() if db then db.shown = true end end)
 frame:SetScript("OnHide", function() if db then db.shown = false end end)
 
--- Header
-local title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-title:SetPoint("TOPLEFT", 8, -7)
-title:SetJustifyH("LEFT")
-title:SetWordWrap(false)
-
-local function SmallButton(text, w)
-    local b = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-    b:SetSize(w, 18)
-    b:SetText(text)
-    if b.SetNormalFontObject then
-        b:SetNormalFontObject(GameFontNormalSmall)
-        b:SetHighlightFontObject(GameFontHighlightSmall)
-    end
-    return b
+-- Header: battleground and clock on the left, a score / totals strip on the right.
+-- The buttons only appear while the mouse is over the window.
+local function Fill(tex, r, g, b, a)
+    if tex.SetColorTexture then tex:SetColorTexture(r, g, b, a) else tex:SetTexture(r, g, b, a) end
 end
 
-local closeBtn = SmallButton("X", 20)
-closeBtn:SetPoint("TOPRIGHT", -4, -3)
-closeBtn:SetScript("OnClick", function() frame:Hide() end)
+local headBG = frame:CreateTexture(nil, "BORDER")
+headBG:SetPoint("TOPLEFT", 1, -1)
+headBG:SetPoint("TOPRIGHT", -1, -1)
+Fill(headBG, 1, 1, 1, 0.05)
+local headLine = frame:CreateTexture(nil, "ARTWORK")
+headLine:SetHeight(1)
+headLine:SetPoint("TOPLEFT", headBG, "BOTTOMLEFT", 0, 0)
+headLine:SetPoint("TOPRIGHT", headBG, "BOTTOMRIGHT", 0, 0)
+Fill(headLine, 1, 1, 1, 0.10)
 
-local cfgBtn = SmallButton("Opts", 38)
-cfgBtn:SetPoint("RIGHT", closeBtn, "LEFT", -2, 0)
+local title = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+title:SetPoint("TOPLEFT", 8, -6)
+title:SetJustifyH("LEFT")
+title:SetWordWrap(false)
+local strip = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+strip:SetJustifyH("RIGHT")
+strip:SetWordWrap(false)
 
-local clearBtn = SmallButton("Clear", 40)
-clearBtn:SetPoint("RIGHT", cfgBtn, "LEFT", -2, 0)
-clearBtn:SetScript("OnClick", function()
-    if IsShiftKeyDown and IsShiftKeyDown() then wipe(timers) else ClearAll() end
-end)
-clearBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:SetText("Clear timers")
-    GameTooltip:AddLine("Shift-click: also clear owned/destroyed rows", 0.8, 0.8, 0.8)
-    GameTooltip:Show()
-end)
-clearBtn:SetScript("OnLeave", GameTooltip_Hide)
+local SetMini, ToggleConfig   -- defined further down
+local headButtons = {}
 
--- "-" switches to the mini view, "+" back to the full window
-local miniBtn = SmallButton("-", 20)
-local SetMini   -- defined after ApplyAppearance
-miniBtn:SetScript("OnClick", function() SetMini(not db.mini) end)
-miniBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:SetText(db.mini and "Full view" or "Mini view")
-    GameTooltip:Show()
-end)
-miniBtn:SetScript("OnLeave", GameTooltip_Hide)
-
--- Mini view header buttons: small, flat, and only shown while the mouse is over the window
-local function FlatButton(text, tip, onClick)
+local function FlatButton(text, width, tip, onClick, tip2)
     local b = CreateFrame("Button", nil, frame)
-    b:SetSize(16, 16)
-    local fs = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    fs:SetPoint("CENTER", 0, 0)
-    fs:SetText(text)
-    fs:SetTextColor(0.65, 0.65, 0.65)
+    b:SetSize(width, 16)
+    b.tip = tip
+    b.label = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    b.label:SetPoint("CENTER", 0, 0)
+    b.label:SetText(text)
+    b.label:SetTextColor(0.65, 0.65, 0.65)
     b:SetScript("OnClick", onClick)
     b:SetScript("OnEnter", function(self)
-        fs:SetTextColor(1, 0.82, 0)
+        self.label:SetTextColor(1, 0.82, 0)
+        if self.icon then self.icon:SetVertexColor(1, 0.82, 0) end
         GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-        GameTooltip:SetText(tip)
+        GameTooltip:SetText(self.tip)
+        if tip2 then GameTooltip:AddLine(tip2, 0.8, 0.8, 0.8) end
         GameTooltip:Show()
     end)
-    b:SetScript("OnLeave", function()
-        fs:SetTextColor(0.65, 0.65, 0.65)
+    b:SetScript("OnLeave", function(self)
+        self.label:SetTextColor(0.65, 0.65, 0.65)
+        if self.icon then self.icon:SetVertexColor(0.7, 0.7, 0.7) end
         GameTooltip:Hide()
     end)
     b:Hide()
+    headButtons[#headButtons + 1] = b
     return b
 end
-local flatClose = FlatButton("x", "Close", function() frame:Hide() end)
-flatClose:SetPoint("TOPRIGHT", -4, -3)
-local flatFull = FlatButton("+", "Full view", function() SetMini(false) end)
-flatFull:SetPoint("RIGHT", flatClose, "LEFT", -2, 0)
+
+local closeBtn = FlatButton("x", 16, "Close", function() frame:Hide() end)
+closeBtn:SetPoint("TOPRIGHT", -4, -3)
+local modeBtn = FlatButton("-", 16, "Mini view", function() SetMini(not db.mini) end)
+modeBtn:SetPoint("RIGHT", closeBtn, "LEFT", -2, 0)
+local gearBtn = FlatButton("", 16, "Settings", function() ToggleConfig() end)
+gearBtn:SetPoint("RIGHT", modeBtn, "LEFT", -2, 0)
+gearBtn.icon = gearBtn:CreateTexture(nil, "ARTWORK")
+gearBtn.icon:SetSize(13, 13)
+gearBtn.icon:SetPoint("CENTER", 0, 0)
+gearBtn.icon:SetTexture("Interface\\Buttons\\UI-OptionsButton")
+gearBtn.icon:SetVertexColor(0.7, 0.7, 0.7)
+local clearBtn = FlatButton("clear", 34, "Clear timers", function()
+    if IsShiftKeyDown and IsShiftKeyDown() then wipe(timers) else ClearAll() end
+end, "Shift-click: also clear owned/destroyed rows")
+clearBtn:SetPoint("RIGHT", gearBtn, "LEFT", -2, 0)
 
 local function LayoutHeader()
     local mini = db and db.mini
-    title:ClearAllPoints()
-    if mini then
-        clearBtn:Hide(); cfgBtn:Hide(); closeBtn:Hide(); miniBtn:Hide()
-        title:SetPoint("TOPLEFT", 8, -6)
-        title:SetPoint("RIGHT", flatFull, "LEFT", -4, 0)
-        title:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", (db.fontSize or 11), "OUTLINE")
-    else
-        clearBtn:Show(); cfgBtn:Show(); closeBtn:Show(); miniBtn:Show()
-        flatClose:Hide(); flatFull:Hide()
-        miniBtn:SetText("-")
-        miniBtn:ClearAllPoints()
-        miniBtn:SetPoint("RIGHT", clearBtn, "LEFT", -2, 0)
-        title:SetPoint("TOPLEFT", 8, -7)
-        title:SetPoint("RIGHT", miniBtn, "LEFT", -4, 0)
-        title:SetFontObject(GameFontNormalSmall)
-    end
+    local font, fs = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", (db and db.fontSize) or 11
+    title:SetFont(font, fs, "OUTLINE")
+    strip:SetFont(font, fs, "OUTLINE")
+    modeBtn.label:SetText(mini and "+" or "-")
+    modeBtn.tip = mini and "Full view" or "Mini view"
     if frame.SetResizeBounds then frame:SetResizeBounds(170, mini and 40 or 70, 600, 500) end
 end
 
 local function UpdateTitle()
-    if curBG then
-        title:SetText("BG Timers - " .. DEFS[curBG].name)
-    else
-        title:SetText("BG Timers (not in a BG)")
-    end
+    title:SetText(HeaderTitle({}, db and db.mini))
 end
 
 -- Empty-state text
@@ -1639,23 +1732,48 @@ grip:SetScript("OnMouseUp", function()
     if db.mini and math.abs(frame:GetHeight() - sizeFrom) > 2 then db.miniFrame.h = frame:GetHeight() end
 end)
 
-local function MiniHover()
-    local over = db.mini and not db.clickThrough and frame:IsMouseOver() and true or false
-    if db.mini then
-        flatClose:SetShown(over); flatFull:SetShown(over); grip:SetShown(over or dragging)
+local function Hover()
+    local over = not db.clickThrough and frame:IsMouseOver() and true or false
+    for _, b in ipairs(headButtons) do b:SetShown(over) end
+    grip:SetShown(over or dragging)
+    if over then
+        title:SetPoint("RIGHT", clearBtn, "LEFT", -4, 0)
     else
-        grip:Show()
+        title:SetPoint("RIGHT", frame, "TOPRIGHT", -6, -12)
     end
+    return over
+end
+
+-- The strip sits on the right of the header when there is room, otherwise on its own line.
+-- Returns the extra height used.
+local function LayoutStrip(text, over, header)
+    local extra = 0
+    if text == "" then
+        strip:Hide()
+    else
+        strip:SetText(text)
+        strip:ClearAllPoints()
+        if title:GetStringWidth() + strip:GetStringWidth() + 26 <= frame:GetWidth() then
+            strip:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -7, -6)
+            strip:SetShown(not over)       -- the buttons take its place on mouseover
+        else
+            strip:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -header)
+            strip:Show()
+            extra = 14
+        end
+    end
+    headBG:SetHeight(header - 3 + extra)
+    return extra
 end
 
 -- Rows
 local rows = {}
 local scroll = 1          -- index of the first entry shown (mouse wheel scrolls)
 local HDR_H = 14          -- section header height
-local MINI_BIG_H = 24     -- mini view: engaged boss row height
 
 local function ClearRowKey(row)
     if not row.key then return end
+    finished[row.key] = nil
     if row.virtual then dismissed[row.key] = true else ClearTimer(row.key) end
 end
 
@@ -1683,18 +1801,11 @@ local function LayoutRow(r)
     r:SetHeight(ROW_H)
     r.icon:SetSize(isz, isz)
     r.icon:ClearAllPoints()
-    r.icon:SetPoint("TOPLEFT", 1, detailed and -3 or -1)
+    r.icon:SetPoint("TOPLEFT", 5, detailed and -3 or -1)    -- room for the faction stripe
     r.clear:ClearAllPoints()
     r.clear:SetPoint("TOPRIGHT", -2, detailed and -2 or -3)
     r.clear:SetWidth((db and db.mini) and 1 or 14)   -- mini rows have no x (right-click still clears)
     r.time:SetWidth(0)
-    if db and db.mini then
-        r.icon:ClearAllPoints()
-        r.icon:SetPoint("TOPLEFT", 5, -1)            -- room for the faction stripe
-        r.stripe:Show()
-    else
-        r.stripe:Hide()
-    end
     r.bar:ClearAllPoints()
     r.bar:SetPoint("TOPLEFT", r.icon, "TOPRIGHT", 2, detailed and 2 or -1)
     r.bar:SetPoint("TOPRIGHT", r.clear, "TOPLEFT", -2, 1)
@@ -1728,18 +1839,17 @@ local function MakeRow(i)
     r.icon = r:CreateTexture(nil, "ARTWORK")
     r.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
 
-    -- mini view: thin faction-colored bar down the left edge
+    -- thin faction-colored bar down the left edge
     r.stripe = r:CreateTexture(nil, "ARTWORK")
     r.stripe:SetWidth(3)
     r.stripe:SetPoint("TOPLEFT", 0, -1)
     r.stripe:SetPoint("BOTTOMLEFT", 0, 1)
-    r.stripe:Hide()
 
     r.clear = CreateFrame("Button", nil, r)
     r.clear:SetSize(14, 14)
-    local x = r.clear:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    x:SetAllPoints()
-    x:SetText("|cffff4040x|r")
+    r.x = r.clear:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    r.x:SetAllPoints()
+    r.x:SetText("|cffff4040x|r")
     r.clear:SetScript("OnClick", function() ClearRowKey(r) end)
     r.clear:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -1800,6 +1910,7 @@ end
 
 local function DrawRow(r, e, now)
     r.key, r.virtual = e.key, e.virtual
+    r:SetAlpha(e.fade or 1)
 
     if e.header then
         r:SetHeight(HDR_H)
@@ -1813,198 +1924,194 @@ local function DrawRow(r, e, now)
 
     r:SetHeight(ROW_H)
     r.hdr:Hide(); r.hdrCount:Hide(); r.hdrLine:Hide()
-    r.icon:Show(); r.bar:Show()
-    if db.mini then r.clear:Hide() else r.clear:Show() end
+    r.icon:Show(); r.bar:Show(); r.stripe:Show()
     if db.mini then
-        local big = e.rank == 1                 -- an engaged boss gets a taller row and larger text
-        local h = big and MINI_BIG_H or ROW_H
-        local font = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
-        local fs = (db.fontSize or 11) + (big and 2 or 0)
-        r:SetHeight(h)
-        r.icon:SetSize(h - 2, h - 2)
-        r.bar:SetHeight(h - 2)
-        r.name:SetFont(font, fs, "OUTLINE")
-        r.time:SetFont(font, fs, "OUTLINE")
-        -- countdowns and boss rows share one fixed timer column; longer score text sizes itself
-        r.time:SetWidth((e.progress or e.static or e.conflict) and 0 or 44)
+        r.clear:Hide()
+    else
+        r.clear:Show()
+        r.x:SetAlpha(r:IsMouseOver() and 1 or 0)    -- the x only shows on the row under the mouse
     end
+
+    local name, status, timeText = Words(e, db.mini)
     r.icon:SetTexture(e.icon)
-    r.name:SetText(e.label)
+    r.name:SetText(status and (name .. "  |cff9d9d9d" .. status .. "|r") or name)
     if db.layout == "detailed" and not db.mini and e.sub then
         r.sub:SetText(e.sub); r.sub:Show()
     else
         r.sub:Hide()
     end
+    -- one fixed, right-aligned timer column so rows line up; score text sizes itself
+    local wide = e.progress or (e.static and e.text and not OWNER_WORD[e.text])
+    r.time:SetWidth(wide and 0 or floor((db.fontSize or 11) * 4))
 
     local c = e.color or COLOR.neutral
     local a = e.dim and 0.45 or 1
-
-    -- background: while something is being captured it shows the CURRENT owner (dimmed),
-    -- so "Horde owns it, Alliance is capturing" is a dim-red background with a blue fill
-    if e.capturer then
-        local o = e.owner and COLOR[e.owner] or COLOR.neutral
-        r.barBG:SetVertexColor(o[1] * 0.5, o[2] * 0.5, o[3] * 0.5, 1)
-    else
-        r.barBG:SetVertexColor(0.10, 0.10, 0.10, 0.8)
-    end
+    local glow = 0
 
     r.time:SetTextColor(1, 1, 1)
-    local glowing = false
-    if e.conflict then
+    if e.done then
+        r.bar:SetValue(1)
+        r.time:SetText("0:00")
+    elseif e.conflict then
         -- seen on the map but we missed the start: a still, split bar - the current owner's
-        -- color on the left half, the attacker's color on the right half. Nothing moves, so it
-        -- cannot be mistaken for progress.
-        local oc = e.owner and COLOR[e.owner] or COLOR.neutral
+        -- color on the left half, the attacker's color on the right half
         r.bar:SetValue(0.5)
-        r.bar:SetStatusBarColor(oc[1], oc[2], oc[3], a)
-        r.barBG:SetVertexColor(c[1], c[2], c[3], 1)
-        r.time:SetText(e.text or "")
+        r.time:SetText("")
     elseif e.progress then
         r.bar:SetValue(max(0, min(1, e.frac or 0)))
-        r.bar:SetStatusBarColor(c[1], c[2], c[3], a)
         r.time:SetText(e.text or "")
     elseif e.static then
         r.bar:SetValue(1)
-        r.bar:SetStatusBarColor(c[1], c[2], c[3], a)
-        r.time:SetText(e.text or "")
+        r.time:SetText(timeText or e.text or "")
     elseif e.up then
         r.bar:SetValue(1)
-        r.bar:SetStatusBarColor(c[1], c[2], c[3], 0.85 * a)
-        if e.hp then
-            r.bar:SetValue(max(0, min(1, e.hp / 100)))   -- an engaged boss shows its health
-            r.time:SetText(e.hp .. "%")
-        else
-            r.time:SetText(Fmt(e.rem))
-        end
+        r.time:SetText(Fmt(e.rem))
     else
         local v = max(0, min(1, e.rem / e.dur))
         r.bar:SetValue(e.fillUp and (1 - v) or v)     -- captures fill up, other timers drain
-        r.bar:SetStatusBarColor(c[1], c[2], c[3], a)
         r.time:SetText(Fmt(e.rem))
         if e.rem <= 10 then
-            r.time:SetTextColor(1, 0.95, 0.2)   -- yellow, never red/blue
-            glowing = not e.dim
+            r.time:SetTextColor(1, 0.95, 0.2)         -- yellow, never red/blue
+            if not e.dim then glow = 0.06 + 0.16 * (0.5 + 0.5 * math.sin(now * 5)) end
+        elseif e.rem <= 30 and e.dur > 30 and not e.dim then
+            r.time:SetTextColor(1, 0.84, 0.55)        -- soft early warning: no pulse, no sound
+            glow = 0.05
         end
     end
 
-    if db.mini then
-        -- dark row, faction stripe, muted fill for progress
-        r.stripe:Show()
-        if r.stripe.SetColorTexture then r.stripe:SetColorTexture(c[1], c[2], c[3], a)
-        else r.stripe:SetTexture(c[1], c[2], c[3], a) end
-        local o = e.owner and COLOR[e.owner] or COLOR.neutral
-        if e.conflict then          -- owner's color on the left half, attacker's on the right
-            r.bar:SetStatusBarColor(o[1], o[2], o[3], 0.40 * a)
-            r.barBG:SetVertexColor(c[1] * 0.40, c[2] * 0.40, c[3] * 0.40, 1)
+    -- dark row, faction stripe, muted fill. While captured, the background tints to the owner.
+    Fill(r.stripe, c[1], c[2], c[3], a)
+    local o = e.owner and COLOR[e.owner] or COLOR.neutral
+    if e.conflict then
+        r.bar:SetStatusBarColor(o[1], o[2], o[3], 0.40 * a)
+        r.barBG:SetVertexColor(c[1] * 0.40, c[2] * 0.40, c[3] * 0.40, 1)
+    else
+        r.bar:SetStatusBarColor(c[1], c[2], c[3], (e.done and 0.70 or 0.42) * a)
+        if e.capturer then
+            r.barBG:SetVertexColor(0.07 + o[1] * 0.16, 0.07 + o[2] * 0.16, 0.07 + o[3] * 0.16, 1)
         else
-            r.bar:SetStatusBarColor(c[1], c[2], c[3], (e.rank == 1 and 0.70 or 0.42) * a)
-            if e.capturer then      -- faint tint of whoever holds it now
-                r.barBG:SetVertexColor(0.07 + o[1] * 0.16, 0.07 + o[2] * 0.16, 0.07 + o[3] * 0.16, 1)
-            else
-                r.barBG:SetVertexColor(0.09, 0.09, 0.09, 0.95)
-            end
+            r.barBG:SetVertexColor(0.09, 0.09, 0.09, 0.95)
         end
     end
 
-    if e.flash then
+    local age = e.winAt and (now - e.winAt)
+    if age and age < WIN_SHOW then          -- just won: flash in the winner's color
+        local w = COLOR[e.winner] or COLOR.neutral
+        Fill(r.flash, 0.25 + w[1] * 0.75, 0.25 + w[2] * 0.75, 0.25 + w[3] * 0.75, 1)
+        r.flash:SetAlpha((1 - age / WIN_SHOW) * (0.35 + 0.30 * math.abs(math.sin(now * 6))))
+        r.flash:Show()
+    elseif e.flash then
+        Fill(r.flash, 1, 1, 1, 1)
         r.flash:SetAlpha(0.10 + 0.22 * (0.5 + 0.5 * math.sin(now * 8)))
         r.flash:Show()
     else
         r.flash:Hide()
     end
-    if glowing then
-        r.glow:SetAlpha(0.06 + 0.16 * (0.5 + 0.5 * math.sin(now * 5)))
+    if glow > 0 then
+        r.glow:SetAlpha(glow)
         r.glow:Show()
     else
         r.glow:Hide()
     end
 end
 
--- Mini view totals: one line per objective type, colored count boxes aligned on the right
-local TOTAL_H = 17
-local totalRows, totalLine = {}, nil
+-- Engaged boss banners: pinned above the rows, never scrolled away
+local banners = {}
 
-local function Box(parent, right, width)
-    local b = {}
-    b.bg = parent:CreateTexture(nil, "ARTWORK")
-    b.bg:SetSize(width, TOTAL_H - 3)
-    b.bg:SetPoint("RIGHT", parent, "RIGHT", -right, 0)
-    b.text = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    b.text:SetPoint("CENTER", b.bg, "CENTER", 0, 0)
-    return b
-end
-
-local function Paint(b, c, text)
-    if b.bg.SetColorTexture then b.bg:SetColorTexture(c[1], c[2], c[3], 1) else b.bg:SetTexture(c[1], c[2], c[3], 1) end
-    b.text:SetText(text)
-    b.bg:Show(); b.text:Show()
-end
-
--- Draws the panel under the header and returns the height it used
-local function DrawTotals(totals)
-    local n = totals and #totals or 0
-    for i = 1, n do
-        local r = totalRows[i]
-        if not r then
-            r = CreateFrame("Frame", nil, frame)
-            r:SetHeight(TOTAL_H)
-            r.name = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            r.name:SetPoint("LEFT", 3, 0)
-            r.lost = Box(r, 0, 38)
-            r.horde = Box(r, 41, 32)
-            r.ally = Box(r, 75, 32)
-            totalRows[i] = r
-        end
-        local t, y = totals[i], HEADER_H + (i - 1) * TOTAL_H
-        local font, fs = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", db.fontSize or 11
-        for _, f in ipairs({ r.name, r.ally.text, r.horde.text, r.lost.text }) do f:SetFont(font, fs, "OUTLINE") end
-        r:ClearAllPoints()
-        r:SetPoint("TOPLEFT", frame, "TOPLEFT", 6, -y)
-        r:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -y)
-        r.name:SetText(t.label)
-        Paint(r.ally, COLOR.Alliance, "A " .. t.Alliance)
-        Paint(r.horde, COLOR.Horde, "H " .. t.Horde)
-        if t.lost > 0 then
-            Paint(r.lost, COLOR.destroyed, "lost " .. t.lost)
-        else
-            r.lost.bg:Hide(); r.lost.text:Hide()
-        end
-        r:Show()
+local function MakeBanner(i)
+    local f = CreateFrame("Frame", nil, frame)
+    f:SetScript("OnMouseUp", function(self, button)
+        if button == "RightButton" then ClearRowKey(self) end
+    end)
+    f:EnableMouseWheel(true)
+    f:SetScript("OnMouseWheel", OnWheel)
+    f.bg = f:CreateTexture(nil, "BACKGROUND")
+    f.bg:SetAllPoints()
+    f.edges = {}
+    for k, p in ipairs({ { "TOPLEFT", "TOPRIGHT" }, { "BOTTOMLEFT", "BOTTOMRIGHT" },
+                         { "TOPLEFT", "BOTTOMLEFT" }, { "TOPRIGHT", "BOTTOMRIGHT" } }) do
+        local t = f:CreateTexture(nil, "OVERLAY")
+        t:SetPoint(p[1]); t:SetPoint(p[2])
+        if k <= 2 then t:SetHeight(1) else t:SetWidth(1) end
+        f.edges[k] = t
     end
-    for i = n + 1, #totalRows do totalRows[i]:Hide() end
-
-    if not totalLine then
-        totalLine = frame:CreateTexture(nil, "ARTWORK")
-        totalLine:SetHeight(1)
-        if totalLine.SetColorTexture then totalLine:SetColorTexture(1, 0.82, 0, 0.45) else totalLine:SetTexture(1, 0.82, 0, 0.45) end
-    end
-    if n == 0 then totalLine:Hide(); return 0 end
-    local y = HEADER_H + n * TOTAL_H + 2
-    totalLine:ClearAllPoints()
-    totalLine:SetPoint("TOPLEFT", frame, "TOPLEFT", 6, -y)
-    totalLine:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -y)
-    totalLine:Show()
-    return n * TOTAL_H + 6
+    f.name = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    f.name:SetPoint("TOPLEFT", 7, -4)
+    f.name:SetJustifyH("LEFT")
+    f.name:SetWordWrap(false)
+    f.value = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    f.value:SetPoint("TOPRIGHT", -7, -4)
+    f.name:SetPoint("RIGHT", f.value, "LEFT", -4, 0)
+    f.bar = CreateFrame("StatusBar", nil, f)
+    f.bar:SetStatusBarTexture("Interface\\Buttons\\WHITE8X8")
+    f.bar:SetMinMaxValues(0, 1)
+    f.bar:SetPoint("BOTTOMLEFT", 6, 4)
+    f.bar:SetPoint("BOTTOMRIGHT", -6, 4)
+    f.track = f.bar:CreateTexture(nil, "BACKGROUND")
+    f.track:SetAllPoints()
+    banners[i] = f
+    return f
 end
 
--- The full window has the tooltip-style border; the mini view a thin 1px one
+-- Draws the banners starting at height y and returns the height they used
+local function DrawBanners(list, y, now)
+    local used = 0
+    local h = db.mini and 26 or 32
+    local font, fs = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", db.fontSize or 11
+    for i, e in ipairs(list) do
+        local f = banners[i] or MakeBanner(i)
+        local c = e.color or COLOR.neutral
+        local name, status = Words(e, db.mini)
+        f.key, f.virtual = e.key, e.virtual
+        f:SetHeight(h)
+        f:ClearAllPoints()
+        f:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, -(y + used + 2))
+        f:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -5, -(y + used + 2))
+        f:EnableMouse(not db.clickThrough)
+        f.name:SetFont(font, fs + 1, "OUTLINE")
+        f.value:SetFont(font, fs + 1, "OUTLINE")
+        f.name:SetText(db.mini and name or (name .. " " .. status))
+        f.value:SetText(e.hp and (e.hp .. "%") or (db.mini and status or ""))
+        local strong = e.flash and (0.10 + 0.12 * math.abs(math.sin(now * 6))) or 0
+        Fill(f.bg, 0.06 + c[1] * (0.12 + strong), 0.03 + c[2] * (0.12 + strong), 0.03 + c[3] * (0.12 + strong), 0.97)
+        local pulse = 0.55 + 0.45 * math.sin(now * 5)
+        for _, t in ipairs(f.edges) do Fill(t, c[1], c[2], c[3], pulse) end
+        f.bar:SetHeight(db.mini and 3 or 4)
+        f.bar:SetValue(e.hp and max(0, min(1, e.hp / 100)) or 1)
+        f.bar:SetStatusBarColor(c[1], c[2], c[3], e.hp and 1 or 0.30)   -- faint when health is unknown
+        Fill(f.track, c[1] * 0.25, c[2] * 0.25, c[3] * 0.25, 1)
+        f:Show()
+        used = used + h + 2
+    end
+    for i = #list + 1, #banners do banners[i].key = nil; banners[i]:Hide() end
+    return used > 0 and (used + 2) or 0
+end
+
+-- Both views use a flat dark panel with a 1px border; "classic" restores the old full-window border
 local function ApplyBackdrop()
-    local mini = db.mini
+    local flat = db.mini or not db.classic
     frame:SetBackdrop({
-        bgFile = mini and "Interface\\Buttons\\WHITE8X8" or "Interface\\Tooltips\\UI-Tooltip-Background",
-        edgeFile = mini and "Interface\\Buttons\\WHITE8X8" or "Interface\\Tooltips\\UI-Tooltip-Border",
-        tile = true, tileSize = 16, edgeSize = mini and 1 or 12,
-        insets = mini and { left = 1, right = 1, top = 1, bottom = 1 } or { left = 3, right = 3, top = 3, bottom = 3 },
+        bgFile = flat and "Interface\\Buttons\\WHITE8X8" or "Interface\\Tooltips\\UI-Tooltip-Background",
+        edgeFile = flat and "Interface\\Buttons\\WHITE8X8" or "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true, tileSize = 16, edgeSize = flat and 1 or 12,
+        insets = flat and { left = 1, right = 1, top = 1, bottom = 1 } or { left = 3, right = 3, top = 3, bottom = 3 },
     })
-    frame:SetBackdropColor(0, 0, 0, db.alpha)
-    if mini then frame:SetBackdropBorderColor(0, 0, 0, 1) else frame:SetBackdropBorderColor(0.6, 0.6, 0.6, 1) end
+    if flat then
+        frame:SetBackdropColor(0.04, 0.04, 0.05, db.alpha)
+        frame:SetBackdropBorderColor(0, 0, 0, 1)
+        headBG:Show(); headLine:Show()
+    else
+        frame:SetBackdropColor(0, 0, 0, db.alpha)
+        frame:SetBackdropBorderColor(0.6, 0.6, 0.6, 1)
+        headBG:Hide(); headLine:Hide()
+    end
 end
 
 -- Apply look-and-feel settings: colors, layout, bar style, scale, click-through
 ApplyAppearance = function()
     ApplyTheme(db.theme or 1)
     ROW_H = (db.mini and 18) or (db.layout == "detailed" and 32) or 20
-    GAP, HEADER_H = db.mini and 1 or 2, db.mini and 22 or 24
+    GAP, HEADER_H = 1, 22
     LayoutHeader()
     ApplyBackdrop()
     for _, r in ipairs(rows) do LayoutRow(r) end
@@ -2013,7 +2120,8 @@ ApplyAppearance = function()
     frame:EnableMouse(mouse)
     frame:EnableMouseWheel(mouse)
     for _, r in ipairs(rows) do r:EnableMouse(mouse); r.clear:EnableMouse(mouse) end
-    closeBtn:EnableMouse(mouse); cfgBtn:EnableMouse(mouse); clearBtn:EnableMouse(mouse); grip:EnableMouse(mouse)
+    for _, b in ipairs(headButtons) do b:EnableMouse(mouse) end
+    grip:EnableMouse(mouse)
 end
 
 SetMini = function(on)
@@ -2037,18 +2145,18 @@ SetMini = function(on)
 end
 
 local function Refresh()
-    local list = BuildList()
-    local totals
-    if db.mini then
-        title:SetText(MiniTitle(list))
-        list, totals = MiniList(list)
-    end
-    local top = HEADER_H + DrawTotals(totals)
+    local all = BuildList()
+    local _, totals = MiniList(all)
+    title:SetText(HeaderTitle(all, db.mini))
+    local list, bosses = SplitBanners(all)
+    if db.mini then list = MiniList(list) end
     local n, now = #list, GetTime()
+    local top = HEADER_H + LayoutStrip(StripText(all, totals), Hover(), HEADER_H)
+    top = top + DrawBanners(bosses, top, now)
     local avail = frame:GetHeight() - top - 16
 
     local function eh(e)
-        return (e.header and HDR_H or (e.rank == 1 and MINI_BIG_H) or ROW_H) + GAP
+        return (e.header and HDR_H or ROW_H) + GAP
     end
     local function tail(i) local t = 0; for k = i, n do t = t + eh(list[k]) end; return t end
 
@@ -2057,7 +2165,7 @@ local function Refresh()
             avail = frame:GetHeight() - top - 5
         else
             -- shrink to fit the rows, up to the height the user allowed
-            local need = n > 0 and (tail(1) - GAP) or 16
+            local need = n > 0 and (tail(1) - GAP) or (#bosses > 0 and 0 or 16)
             local fits = need <= db.miniFrame.h - top - 5
             local want = fits and (top + need + 5) or db.miniFrame.h
             avail = fits and need or (want - top - 16)
@@ -2072,8 +2180,6 @@ local function Refresh()
             end
         end
     end
-    MiniHover()
-
     if scroll > n then scroll = max(1, n) end
     if scroll < 1 then scroll = 1 end
     while scroll > 1 and tail(scroll - 1) <= avail + GAP do scroll = scroll - 1 end  -- don't leave blank space
@@ -2097,7 +2203,7 @@ local function Refresh()
         rows[i]:Hide()
     end
 
-    if n == 0 then
+    if n == 0 and #bosses == 0 then
         if curBG and not db.bgs[curBG].enabled then
             emptyText:SetText(DEFS[curBG].name .. " timers are disabled")
         elseif curBG then
@@ -2165,6 +2271,7 @@ function DetectBG()
         end
         curBG = id
         wipe(timers)
+        wipe(finished)
         wipe(dismissed)
         wipe(abOwner)
         wipe(avOwner)
@@ -2280,7 +2387,6 @@ mm:SetScript("OnDragStart", function(self)
 end)
 mm:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
 
-local ToggleConfig -- forward declaration
 mm:SetScript("OnClick", function(_, button)
     if button == "RightButton" then
         ToggleConfig()
@@ -2442,11 +2548,14 @@ local function BuildConfig()
     Check("Detailed rows (taller, with a status line under each bar)",
         function() return db.layout == "detailed" end,
         function(v) db.layout = v and "detailed" or "compact"; ApplyAppearance() end)
+    Check("Classic border on the full window",
+        function() return db.classic end,
+        function(v) db.classic = v; ApplyAppearance() end)
     cy = cy - 4
     NewSlider(content, 6, cy, "Window opacity", 0.2, 1, 0.05,
         function(v) return string.format("%d%%", floor(v * 100 + 0.5)) end,
         function() return db.alpha end,
-        function(v) db.alpha = v; frame:SetBackdropColor(0, 0, 0, v) end)
+        function(v) db.alpha = v; ApplyAppearance() end)
     cy = cy - 40
     NewSlider(content, 6, cy, "Window size", 0.6, 1.6, 0.05,
         function(v) return string.format("%d%%", floor(v * 100 + 0.5)) end,
@@ -2534,7 +2643,6 @@ ToggleConfig = function()
     if not cfg then cfg = BuildConfig() end
     cfg:SetShown(not cfg:IsShown())
 end
-cfgBtn:SetScript("OnClick", ToggleConfig)
 
 -- Reports which map / score functions exist on this client and what they return
 local function ProbeLines()
@@ -2785,8 +2893,6 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
         frame:SetSize(s.w, s.h)
         frame:ClearAllPoints()
         frame:SetPoint(f.point, UIParent, f.relPoint or f.point, f.x, f.y)
-        frame:SetBackdropColor(0, 0, 0, db.alpha)
-        frame:SetBackdropBorderColor(0.6, 0.6, 0.6, 1)
         ApplyAppearance()
         PlaceMinimap()
         mm:SetShown(db.showMinimap)
@@ -3003,10 +3109,10 @@ SlashCmdList["BGTIMERS"] = function(input)
         Cap("Iceblood Tower", "tower", "Alliance", "Horde", 215, " attacking")
         Own("Tower Point", "tower", "Horde")
         -- Bosses
-        timers["boss:Drek'Thar"] = { key = "boss:Drek'Thar", label = "Drek'Thar ENGAGED", icon = ICON.boss,
+        timers["boss:Drek'Thar"] = { key = "boss:Drek'Thar", label = "Drek'Thar engaged", icon = ICON.boss,
             color = COLOR.Horde, start = now - 75, duration = 0, up = true, engaged = true, owner = "Horde",
             section = "bosses", order = BOSS_ORDER["Drek'Thar"], expireAt = now + 120, flashUntil = now + 10, hp = 64 }
-        timers["boss:Vanndar Stormpike"] = { key = "boss:Vanndar Stormpike", label = "Vanndar Stormpike yelled?",
+        timers["boss:Vanndar Stormpike"] = { key = "boss:Vanndar Stormpike", label = "Vanndar Stormpike alerted",
             icon = ICON.boss, color = COLOR.Alliance, start = now, duration = 0, up = true, dim = true,
             owner = "Alliance", section = "bosses", order = BOSS_ORDER["Vanndar Stormpike"], expireAt = now + 60 }
         print("|cff55ccffBG Timers:|r sample Alterac Valley rows added. Shift-click Clear (or /bgt clear all) removes them.")
