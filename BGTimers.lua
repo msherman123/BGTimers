@@ -188,7 +188,9 @@ local function InitDB()
     db.minimapAngle = db.minimapAngle or 215
     db.frame = db.frame or { point = "CENTER", relPoint = "CENTER", x = 0, y = 0, w = 290, h = 260 }
     if db.mini == nil then db.mini = false end
-    db.miniFrame = db.miniFrame or { w = 230, h = 170 }
+    db.miniFrame = db.miniFrame or { w = 230, h = 300 }
+    -- the mini window now shrinks to fit, so its saved height is only the maximum
+    if not db.miniFit then db.miniFit = true; db.miniFrame.h = max(db.miniFrame.h, 300) end
     db.bgs = db.bgs or {}
     for _, id in ipairs(ORDER) do
         db.bgs[id] = db.bgs[id] or {}
@@ -1489,13 +1491,17 @@ local function SaveFrame()
     local point, _, relPoint, x, y = frame:GetPoint()
     db.frame.point, db.frame.relPoint, db.frame.x, db.frame.y = point, relPoint, x, y
     local s = SizeStore()
-    s.w, s.h = frame:GetWidth(), frame:GetHeight()
+    s.w = frame:GetWidth()
+    if not db.mini then s.h = frame:GetHeight() end   -- mini: height follows the rows
 end
 
+local dragging = false    -- the mini window is not auto-sized while being moved or resized
+
 frame:SetScript("OnDragStart", function(self)
-    if not db.locked then self:StartMoving() end
+    if not db.locked then dragging = true; self:StartMoving() end
 end)
 frame:SetScript("OnDragStop", function(self)
+    dragging = false
     self:StopMovingOrSizing()
     SaveFrame()
 end)
@@ -1550,20 +1556,52 @@ miniBtn:SetScript("OnEnter", function(self)
 end)
 miniBtn:SetScript("OnLeave", GameTooltip_Hide)
 
+-- Mini view header buttons: small, flat, and only shown while the mouse is over the window
+local function FlatButton(text, tip, onClick)
+    local b = CreateFrame("Button", nil, frame)
+    b:SetSize(16, 16)
+    local fs = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    fs:SetPoint("CENTER", 0, 0)
+    fs:SetText(text)
+    fs:SetTextColor(0.65, 0.65, 0.65)
+    b:SetScript("OnClick", onClick)
+    b:SetScript("OnEnter", function(self)
+        fs:SetTextColor(1, 0.82, 0)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:SetText(tip)
+        GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function()
+        fs:SetTextColor(0.65, 0.65, 0.65)
+        GameTooltip:Hide()
+    end)
+    b:Hide()
+    return b
+end
+local flatClose = FlatButton("x", "Close", function() frame:Hide() end)
+flatClose:SetPoint("TOPRIGHT", -4, -3)
+local flatFull = FlatButton("+", "Full view", function() SetMini(false) end)
+flatFull:SetPoint("RIGHT", flatClose, "LEFT", -2, 0)
+
 local function LayoutHeader()
     local mini = db and db.mini
-    miniBtn:SetText(mini and "+" or "-")
-    miniBtn:ClearAllPoints()
-    if mini then
-        clearBtn:Hide(); cfgBtn:Hide()
-        miniBtn:SetPoint("RIGHT", closeBtn, "LEFT", -2, 0)
-    else
-        clearBtn:Show(); cfgBtn:Show()
-        miniBtn:SetPoint("RIGHT", clearBtn, "LEFT", -2, 0)
-    end
     title:ClearAllPoints()
-    title:SetPoint("TOPLEFT", 8, -7)
-    title:SetPoint("RIGHT", miniBtn, "LEFT", -4, 0)
+    if mini then
+        clearBtn:Hide(); cfgBtn:Hide(); closeBtn:Hide(); miniBtn:Hide()
+        title:SetPoint("TOPLEFT", 8, -6)
+        title:SetPoint("RIGHT", flatFull, "LEFT", -4, 0)
+        title:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", (db.fontSize or 11), "OUTLINE")
+    else
+        clearBtn:Show(); cfgBtn:Show(); closeBtn:Show(); miniBtn:Show()
+        flatClose:Hide(); flatFull:Hide()
+        miniBtn:SetText("-")
+        miniBtn:ClearAllPoints()
+        miniBtn:SetPoint("RIGHT", clearBtn, "LEFT", -2, 0)
+        title:SetPoint("TOPLEFT", 8, -7)
+        title:SetPoint("RIGHT", miniBtn, "LEFT", -4, 0)
+        title:SetFontObject(GameFontNormalSmall)
+    end
+    if frame.SetResizeBounds then frame:SetResizeBounds(170, mini and 40 or 70, 600, 500) end
 end
 
 local function UpdateTitle()
@@ -1588,11 +1626,27 @@ grip:SetPoint("BOTTOMRIGHT", -2, 2)
 grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
 grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
 grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
-grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
+local sizeFrom = 0
+grip:SetScript("OnMouseDown", function()
+    dragging, sizeFrom = true, frame:GetHeight()
+    frame:StartSizing("BOTTOMRIGHT")
+end)
 grip:SetScript("OnMouseUp", function()
+    dragging = false
     frame:StopMovingOrSizing()
     SaveFrame()
+    -- in the mini view, dragging the height sets how tall it may grow
+    if db.mini and math.abs(frame:GetHeight() - sizeFrom) > 2 then db.miniFrame.h = frame:GetHeight() end
 end)
+
+local function MiniHover()
+    local over = db.mini and not db.clickThrough and frame:IsMouseOver() and true or false
+    if db.mini then
+        flatClose:SetShown(over); flatFull:SetShown(over); grip:SetShown(over or dragging)
+    else
+        grip:Show()
+    end
+end
 
 -- Rows
 local rows = {}
@@ -1633,6 +1687,14 @@ local function LayoutRow(r)
     r.clear:ClearAllPoints()
     r.clear:SetPoint("TOPRIGHT", -2, detailed and -2 or -3)
     r.clear:SetWidth((db and db.mini) and 1 or 14)   -- mini rows have no x (right-click still clears)
+    r.time:SetWidth(0)
+    if db and db.mini then
+        r.icon:ClearAllPoints()
+        r.icon:SetPoint("TOPLEFT", 5, -1)            -- room for the faction stripe
+        r.stripe:Show()
+    else
+        r.stripe:Hide()
+    end
     r.bar:ClearAllPoints()
     r.bar:SetPoint("TOPLEFT", r.icon, "TOPRIGHT", 2, detailed and 2 or -1)
     r.bar:SetPoint("TOPRIGHT", r.clear, "TOPLEFT", -2, 1)
@@ -1665,6 +1727,13 @@ local function MakeRow(i)
 
     r.icon = r:CreateTexture(nil, "ARTWORK")
     r.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+
+    -- mini view: thin faction-colored bar down the left edge
+    r.stripe = r:CreateTexture(nil, "ARTWORK")
+    r.stripe:SetWidth(3)
+    r.stripe:SetPoint("TOPLEFT", 0, -1)
+    r.stripe:SetPoint("BOTTOMLEFT", 0, 1)
+    r.stripe:Hide()
 
     r.clear = CreateFrame("Button", nil, r)
     r.clear:SetSize(14, 14)
@@ -1701,6 +1770,7 @@ local function MakeRow(i)
 
     r.time = r.bar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     r.time:SetPoint("RIGHT", -3, 0)
+    r.time:SetJustifyH("RIGHT")
     r.name = r.bar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     r.name:SetPoint("LEFT", 3, 0)
     r.name:SetPoint("RIGHT", r.time, "LEFT", -3, 0)
@@ -1734,7 +1804,7 @@ local function DrawRow(r, e, now)
     if e.header then
         r:SetHeight(HDR_H)
         r.key = nil
-        r.icon:Hide(); r.clear:Hide(); r.bar:Hide(); r.sub:Hide()
+        r.icon:Hide(); r.clear:Hide(); r.bar:Hide(); r.sub:Hide(); r.stripe:Hide()
         r.hdr:SetText(e.title); r.hdr:Show()
         r.hdrCount:SetText(e.counts or ""); r.hdrCount:Show()
         r.hdrLine:Show()
@@ -1755,6 +1825,8 @@ local function DrawRow(r, e, now)
         r.bar:SetHeight(h - 2)
         r.name:SetFont(font, fs, "OUTLINE")
         r.time:SetFont(font, fs, "OUTLINE")
+        -- countdowns and boss rows share one fixed timer column; longer score text sizes itself
+        r.time:SetWidth((e.progress or e.static or e.conflict) and 0 or 44)
     end
     r.icon:SetTexture(e.icon)
     r.name:SetText(e.label)
@@ -1765,7 +1837,6 @@ local function DrawRow(r, e, now)
     end
 
     local c = e.color or COLOR.neutral
-    if db.mini then c = { c[1] * 0.85, c[2] * 0.85, c[3] * 0.85 } end   -- flat bars: a touch deeper
     local a = e.dim and 0.45 or 1
 
     -- background: while something is being captured it shows the CURRENT owner (dimmed),
@@ -1813,6 +1884,25 @@ local function DrawRow(r, e, now)
         if e.rem <= 10 then
             r.time:SetTextColor(1, 0.95, 0.2)   -- yellow, never red/blue
             glowing = not e.dim
+        end
+    end
+
+    if db.mini then
+        -- dark row, faction stripe, muted fill for progress
+        r.stripe:Show()
+        if r.stripe.SetColorTexture then r.stripe:SetColorTexture(c[1], c[2], c[3], a)
+        else r.stripe:SetTexture(c[1], c[2], c[3], a) end
+        local o = e.owner and COLOR[e.owner] or COLOR.neutral
+        if e.conflict then          -- owner's color on the left half, attacker's on the right
+            r.bar:SetStatusBarColor(o[1], o[2], o[3], 0.40 * a)
+            r.barBG:SetVertexColor(c[1] * 0.40, c[2] * 0.40, c[3] * 0.40, 1)
+        else
+            r.bar:SetStatusBarColor(c[1], c[2], c[3], (e.rank == 1 and 0.70 or 0.42) * a)
+            if e.capturer then      -- faint tint of whoever holds it now
+                r.barBG:SetVertexColor(0.07 + o[1] * 0.16, 0.07 + o[2] * 0.16, 0.07 + o[3] * 0.16, 1)
+            else
+                r.barBG:SetVertexColor(0.09, 0.09, 0.09, 0.95)
+            end
         end
     end
 
@@ -1866,6 +1956,8 @@ local function DrawTotals(totals)
             totalRows[i] = r
         end
         local t, y = totals[i], HEADER_H + (i - 1) * TOTAL_H
+        local font, fs = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", db.fontSize or 11
+        for _, f in ipairs({ r.name, r.ally.text, r.horde.text, r.lost.text }) do f:SetFont(font, fs, "OUTLINE") end
         r:ClearAllPoints()
         r:SetPoint("TOPLEFT", frame, "TOPLEFT", 6, -y)
         r:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -y)
@@ -1912,6 +2004,7 @@ end
 ApplyAppearance = function()
     ApplyTheme(db.theme or 1)
     ROW_H = (db.mini and 18) or (db.layout == "detailed" and 32) or 20
+    GAP, HEADER_H = db.mini and 1 or 2, db.mini and 22 or 24
     LayoutHeader()
     ApplyBackdrop()
     for _, r in ipairs(rows) do LayoutRow(r) end
@@ -1928,7 +2021,8 @@ SetMini = function(on)
     if on == db.mini then return end
     local left, top = frame:GetLeft(), frame:GetTop()
     local s = SizeStore()
-    s.w, s.h = frame:GetWidth(), frame:GetHeight()
+    s.w = frame:GetWidth()
+    if not db.mini then s.h = frame:GetHeight() end
     db.mini = on
     s = SizeStore()
     frame:SetSize(s.w, s.h)
@@ -1957,6 +2051,28 @@ local function Refresh()
         return (e.header and HDR_H or (e.rank == 1 and MINI_BIG_H) or ROW_H) + GAP
     end
     local function tail(i) local t = 0; for k = i, n do t = t + eh(list[k]) end; return t end
+
+    if db.mini then
+        if dragging then
+            avail = frame:GetHeight() - top - 5
+        else
+            -- shrink to fit the rows, up to the height the user allowed
+            local need = n > 0 and (tail(1) - GAP) or 16
+            local fits = need <= db.miniFrame.h - top - 5
+            local want = fits and (top + need + 5) or db.miniFrame.h
+            avail = fits and need or (want - top - 16)
+            if math.abs(frame:GetHeight() - want) > 0.5 then
+                local left, upper = frame:GetLeft(), frame:GetTop()
+                if frame:GetPoint() ~= "TOPLEFT" and left and upper then   -- grow downward only
+                    frame:ClearAllPoints()
+                    frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, upper)
+                    SaveFrame()
+                end
+                frame:SetHeight(want)
+            end
+        end
+    end
+    MiniHover()
 
     if scroll > n then scroll = max(1, n) end
     if scroll < 1 then scroll = 1 end

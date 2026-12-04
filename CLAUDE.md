@@ -1,7 +1,7 @@
 # BG Timers - World of Warcraft "Forever" (Classic Era based) battleground timer addon
 
 Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~2600 lines) + `BGTimers/BGTimers.toc`.
-Current version: 1.5.1. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
+Current version: 1.6.0. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
 
 ## Folders and backup
 - **Edit here (main folder):** `D:\Projects\BGTimers`. `BGTimers.lua` and `BGTimers.toc` sit at the top level.
@@ -20,6 +20,8 @@ Current version: 1.5.1. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (hel
 ## What it does
 Small resizable window with sections, icons, clearable rows, per-BG and per-timer settings, minimap clock icon, sounds,
 banners, themes, compact/detailed layout, mini view (`/bgt mini` or the -/+ header button), match history, message log.
+- **Mini view style** (the full window is deliberately unchanged): flat buttons shown on mouseover, dark rows with a faction stripe
+  and muted fill, fixed timer column, totals panel on top, window shrinks to fit up to `db.miniFrame.h`.
 - **Warsong Gulch**: flag return/respawn timers, capture score.
 - **Arathi Basin**: contested-base countdown (60s), base owners, Score section: real scores from the top status bar widget
   plus time-to-win using the rate for bases held (1->0.83/s, 2->1.11/s, 3->1.67/s, 4->3.33/s, 5->30/s; win at 2000).

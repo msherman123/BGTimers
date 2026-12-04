@@ -113,7 +113,14 @@ local slash = SlashCmdList.BGTIMERS
 reset(); slash("test"); ADV(1)
 local fw, fh = BGTimersFrame.w, BGTimersFrame.h
 slash("mini"); ADV(1)
-check(db.mini and BGTimersFrame.w == 230 and BGTimersFrame.h == 170, "mini view uses its own size")
+check(db.mini and BGTimersFrame.w == 230, "mini view uses its own width")
+-- header 22 + totals (2 x 17 + 6) + boss rows (25 + 19) + 4 countdowns (19 each) - gap 1 + padding 5
+check(BGTimersFrame.h == 22 + 40 + 25 + 19 + 4 * 19 - 1 + 5, "mini height fits its rows (" .. BGTimersFrame.h .. ")")
+db.miniFrame.h = 120; ADV(1)
+check(BGTimersFrame.h == 120, "mini height stops at the allowed maximum")
+db.miniFrame.h = 300; ADV(1)
+BGTimersFrame.IsMouseOver = function() return true end; ADV(1)
+BGTimersFrame.IsMouseOver = function() return false end; ADV(1)
 local m, totals = BGT.mini(BGT.list())
 check(totals[1].label == "Towers" and totals[1].Alliance == 1 and totals[1].Horde == 1 and totals[1].lost == 1, "tower totals")
 check(totals[2].label == "Graveyards" and totals[2].Alliance == 1 and totals[2].Horde == 1, "graveyard totals")
@@ -133,7 +140,10 @@ for _, e in ipairs(m) do if e.rank == 3 then if e.rem < last then sorted = false
 check(sorted, "countdowns sorted soonest first")
 BGTimersFrame:SetSize(200, 120); slash("mini"); ADV(1)
 check(not db.mini and BGTimersFrame.w == fw and BGTimersFrame.h == fh, "full size restored")
-slash("mini"); check(BGTimersFrame.w == 200 and BGTimersFrame.h == 120, "mini size remembered")
+slash("mini"); check(BGTimersFrame.w == 200 and db.miniFrame.h == 300, "mini width and maximum height remembered")
+reset(); ADV(1)
+check(BGTimersFrame.h < 90, "mini window shrinks when there is little to show (" .. BGTimersFrame.h .. ")")
+slash("mini"); ADV(1); check(BGTimersFrame.h == fh, "shrinking does not change the full window height"); slash("mini")
 fire("ADDON_LOADED", "BGTimers"); check(BGTimersFrame.w == 200, "mini size applied on load")
 units.target = { name = "Drek'Thar", combat = true, hp = 300 }; slash("boss")
 for _, z in ipairs({ "Warsong Gulch", "Arathi Basin" }) do zone = z; fire("ZONE_CHANGED_NEW_AREA"); slash("test"); ADV(3) end
