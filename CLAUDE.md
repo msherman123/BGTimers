@@ -4,10 +4,11 @@ Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~2600 lines)
 Current version: 1.5.1. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
 
 ## Folders and backup
-- **Edit here (live addon, working copy):** `C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns\BGTimers`
-- **Mirror:** `D:\Projects\BGTimers`. After editing, copy the changed live files here. `BGTimers.lua` and `BGTimers.toc` sit at the top level; `CLAUDE.md` lives only here.
-- **Git backup:** local repository in `D:\Projects\BGTimers`.
-- Before editing, compare the live and mirror files. If they differ, ask the owner which is correct before copying either way.
+- **Edit here (main folder):** `D:\Projects\BGTimers`. `BGTimers.lua` and `BGTimers.toc` sit at the top level.
+- **Mirror (live addon the game loads):** `C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns\BGTimers`. After editing, copy
+  only the changed `BGTimers.lua` / `BGTimers.toc` there. `CLAUDE.md` and `tests/` stay in the main folder.
+- **Git:** local repository in `D:\Projects\BGTimers`.
+- Before editing, compare the main and live files. If they differ, ask the owner which is correct before copying either way.
 
 ## Standing rules from the owner (follow these)
 - **Make no code changes unless he specifically tells you to.** When he reports a problem or asks a question, diagnose and explain first, propose the change, and wait for a go-ahead ("do it", "fix it", "yes, make those changes").
@@ -49,7 +50,7 @@ Keys: `b:<base>` (AB), `o:<objective>` (AV), `boss:<name>`, `score:<side>`.
 ## Testing
 LuaJIT with a fake WoW API (covers boss detection and the mini view only):
 ```
-luajit tests/harness.lua "C:/Program Files (x86)/World of Warcraft/_forever_/Interface/AddOns/BGTimers/BGTimers.lua"
+luajit tests/harness.lua BGTimers.lua
 ```
 Prints PASS/FAIL per check and ends with "FAILS: n". Add checks for new features.
 The older Python (lupa) suite (`tests/test_bgt.py`, `requirements.txt`) is not in this folder, and Python was not found on this PC.
