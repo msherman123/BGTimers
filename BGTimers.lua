@@ -1438,25 +1438,21 @@ local function MiniList(list)
         if a.order ~= b.order then return a.order < b.order end
         return a.key < b.key
     end)
+    local totals = {}     -- drawn in a fixed panel above the rows
     for _, g in ipairs({ "Towers", "GYs", "Bases" }) do
         local h = held[g]
         if h then
-            live[#live + 1] = {
-                key = "sum:" .. g, virtual = true, static = true, summary = true, label = g,
-                icon = (g == "Towers" and ICON.tower) or (g == "GYs" and ICON.graveyard) or ICON.flagA,
-                color = COLOR.panel, rem = 0, dur = 1,
-                text = string.format("|cff%sA %d|r  |cff%sH %d|r%s", Hex(COLOR.Alliance), h.Alliance,
-                    Hex(COLOR.Horde), h.Horde, h.lost > 0 and ("  lost " .. h.lost) or ""),
-            }
+            totals[#totals + 1] = { label = (g == "GYs") and "Graveyards" or g,
+                Alliance = h.Alliance, Horde = h.Horde, lost = h.lost }
         end
     end
-    return live
+    return live, totals
 end
 
 local function MiniTitle(list)
     if not curBG then return "BG Timers" end
     for _, e in ipairs(list) do
-        if e.key == "matchTime" then return curBG:upper() .. "  " .. Fmt(e.rem) end
+        if e.key == "matchTime" then return curBG:upper() .. "  |cffffffff" .. Fmt(e.rem) .. "|r" end
     end
     return curBG:upper()
 end
@@ -1602,6 +1598,7 @@ end)
 local rows = {}
 local scroll = 1          -- index of the first entry shown (mouse wheel scrolls)
 local HDR_H = 14          -- section header height
+local MINI_BIG_H = 24     -- mini view: engaged boss row height
 
 local function ClearRowKey(row)
     if not row.key then return end
@@ -1651,7 +1648,7 @@ local function LayoutRow(r)
     r.sub:SetFont(font, max(8, fs - 2))
     r.hdr:SetFont(font, fs)
     r.hdrCount:SetFont(font, max(8, fs - 1))
-    local tex = TexPath()
+    local tex = (db and db.mini) and "Interface\\Buttons\\WHITE8X8" or TexPath()   -- mini is always flat
     r.bar:SetStatusBarTexture(tex)
     r.barBG:SetTexture(tex)
 end
@@ -1748,7 +1745,17 @@ local function DrawRow(r, e, now)
     r.hdr:Hide(); r.hdrCount:Hide(); r.hdrLine:Hide()
     r.icon:Show(); r.bar:Show()
     if db.mini then r.clear:Hide() else r.clear:Show() end
-    if e.summary then r.key = nil end
+    if db.mini then
+        local big = e.rank == 1                 -- an engaged boss gets a taller row and larger text
+        local h = big and MINI_BIG_H or ROW_H
+        local font = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
+        local fs = (db.fontSize or 11) + (big and 2 or 0)
+        r:SetHeight(h)
+        r.icon:SetSize(h - 2, h - 2)
+        r.bar:SetHeight(h - 2)
+        r.name:SetFont(font, fs, "OUTLINE")
+        r.time:SetFont(font, fs, "OUTLINE")
+    end
     r.icon:SetTexture(e.icon)
     r.name:SetText(e.label)
     if db.layout == "detailed" and not db.mini and e.sub then
@@ -1758,6 +1765,7 @@ local function DrawRow(r, e, now)
     end
 
     local c = e.color or COLOR.neutral
+    if db.mini then c = { c[1] * 0.85, c[2] * 0.85, c[3] * 0.85 } end   -- flat bars: a touch deeper
     local a = e.dim and 0.45 or 1
 
     -- background: while something is being captured it shows the CURRENT owner (dimmed),
@@ -1822,11 +1830,90 @@ local function DrawRow(r, e, now)
     end
 end
 
+-- Mini view totals: one line per objective type, colored count boxes aligned on the right
+local TOTAL_H = 17
+local totalRows, totalLine = {}, nil
+
+local function Box(parent, right, width)
+    local b = {}
+    b.bg = parent:CreateTexture(nil, "ARTWORK")
+    b.bg:SetSize(width, TOTAL_H - 3)
+    b.bg:SetPoint("RIGHT", parent, "RIGHT", -right, 0)
+    b.text = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    b.text:SetPoint("CENTER", b.bg, "CENTER", 0, 0)
+    return b
+end
+
+local function Paint(b, c, text)
+    if b.bg.SetColorTexture then b.bg:SetColorTexture(c[1], c[2], c[3], 1) else b.bg:SetTexture(c[1], c[2], c[3], 1) end
+    b.text:SetText(text)
+    b.bg:Show(); b.text:Show()
+end
+
+-- Draws the panel under the header and returns the height it used
+local function DrawTotals(totals)
+    local n = totals and #totals or 0
+    for i = 1, n do
+        local r = totalRows[i]
+        if not r then
+            r = CreateFrame("Frame", nil, frame)
+            r:SetHeight(TOTAL_H)
+            r.name = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            r.name:SetPoint("LEFT", 3, 0)
+            r.lost = Box(r, 0, 38)
+            r.horde = Box(r, 41, 32)
+            r.ally = Box(r, 75, 32)
+            totalRows[i] = r
+        end
+        local t, y = totals[i], HEADER_H + (i - 1) * TOTAL_H
+        r:ClearAllPoints()
+        r:SetPoint("TOPLEFT", frame, "TOPLEFT", 6, -y)
+        r:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -y)
+        r.name:SetText(t.label)
+        Paint(r.ally, COLOR.Alliance, "A " .. t.Alliance)
+        Paint(r.horde, COLOR.Horde, "H " .. t.Horde)
+        if t.lost > 0 then
+            Paint(r.lost, COLOR.destroyed, "lost " .. t.lost)
+        else
+            r.lost.bg:Hide(); r.lost.text:Hide()
+        end
+        r:Show()
+    end
+    for i = n + 1, #totalRows do totalRows[i]:Hide() end
+
+    if not totalLine then
+        totalLine = frame:CreateTexture(nil, "ARTWORK")
+        totalLine:SetHeight(1)
+        if totalLine.SetColorTexture then totalLine:SetColorTexture(1, 0.82, 0, 0.45) else totalLine:SetTexture(1, 0.82, 0, 0.45) end
+    end
+    if n == 0 then totalLine:Hide(); return 0 end
+    local y = HEADER_H + n * TOTAL_H + 2
+    totalLine:ClearAllPoints()
+    totalLine:SetPoint("TOPLEFT", frame, "TOPLEFT", 6, -y)
+    totalLine:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -y)
+    totalLine:Show()
+    return n * TOTAL_H + 6
+end
+
+-- The full window has the tooltip-style border; the mini view a thin 1px one
+local function ApplyBackdrop()
+    local mini = db.mini
+    frame:SetBackdrop({
+        bgFile = mini and "Interface\\Buttons\\WHITE8X8" or "Interface\\Tooltips\\UI-Tooltip-Background",
+        edgeFile = mini and "Interface\\Buttons\\WHITE8X8" or "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true, tileSize = 16, edgeSize = mini and 1 or 12,
+        insets = mini and { left = 1, right = 1, top = 1, bottom = 1 } or { left = 3, right = 3, top = 3, bottom = 3 },
+    })
+    frame:SetBackdropColor(0, 0, 0, db.alpha)
+    if mini then frame:SetBackdropBorderColor(0, 0, 0, 1) else frame:SetBackdropBorderColor(0.6, 0.6, 0.6, 1) end
+end
+
 -- Apply look-and-feel settings: colors, layout, bar style, scale, click-through
 ApplyAppearance = function()
     ApplyTheme(db.theme or 1)
     ROW_H = (db.mini and 18) or (db.layout == "detailed" and 32) or 20
     LayoutHeader()
+    ApplyBackdrop()
     for _, r in ipairs(rows) do LayoutRow(r) end
     frame:SetScale(db.scale or 1)
     local mouse = not db.clickThrough
@@ -1857,21 +1944,25 @@ end
 
 local function Refresh()
     local list = BuildList()
+    local totals
     if db.mini then
         title:SetText(MiniTitle(list))
-        list = MiniList(list)
+        list, totals = MiniList(list)
     end
+    local top = HEADER_H + DrawTotals(totals)
     local n, now = #list, GetTime()
-    local avail = frame:GetHeight() - HEADER_H - 16
+    local avail = frame:GetHeight() - top - 16
 
-    local function eh(e) return (e.header and HDR_H or ROW_H) + GAP end
+    local function eh(e)
+        return (e.header and HDR_H or (e.rank == 1 and MINI_BIG_H) or ROW_H) + GAP
+    end
     local function tail(i) local t = 0; for k = i, n do t = t + eh(list[k]) end; return t end
 
     if scroll > n then scroll = max(1, n) end
     if scroll < 1 then scroll = 1 end
     while scroll > 1 and tail(scroll - 1) <= avail + GAP do scroll = scroll - 1 end  -- don't leave blank space
 
-    local shown, used, y = 0, 0, HEADER_H
+    local shown, used, y = 0, 0, top
     for i = scroll, n do
         local e = list[i]
         local h = eh(e)

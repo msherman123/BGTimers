@@ -1,7 +1,7 @@
 # BG Timers - World of Warcraft "Forever" (Classic Era based) battleground timer addon
 
 Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~2600 lines) + `BGTimers/BGTimers.toc`.
-Current version: 1.5.0. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
+Current version: 1.5.1. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
 
 ## Folders and backup
 - **Edit here (live addon, working copy):** `C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns\BGTimers`

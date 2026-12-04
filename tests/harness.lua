@@ -114,7 +114,12 @@ reset(); slash("test"); ADV(1)
 local fw, fh = BGTimersFrame.w, BGTimersFrame.h
 slash("mini"); ADV(1)
 check(db.mini and BGTimersFrame.w == 230 and BGTimersFrame.h == 170, "mini view uses its own size")
-local m = BGT.mini(BGT.list())
+local m, totals = BGT.mini(BGT.list())
+check(totals[1].label == "Towers" and totals[1].Alliance == 1 and totals[1].Horde == 1 and totals[1].lost == 1, "tower totals")
+check(totals[2].label == "Graveyards" and totals[2].Alliance == 1 and totals[2].Horde == 1, "graveyard totals")
+local shownTotals = false
+for _, f in ipairs(texts) do if f.text == "Graveyards" then shownTotals = true end end
+check(shownTotals, "totals panel drawn")
 local hdr, owned = false, false
 for _, e in ipairs(m) do
     if e.header then hdr = true end
