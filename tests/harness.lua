@@ -17,6 +17,7 @@ local function widget()
         GetLeft = function() return 100 end, GetTop = function() return 500 end,
         GetPoint = function() return "CENTER", nil, "CENTER", 0, 0 end,
         SetText = function(s, t) s.text = t end, GetText = function(s) return s.text end,
+        SetTexture = function(s, t) s.texture = t end,
         CreateTexture = function() return widget() end,
         CreateFontString = function() local f = widget(); texts[#texts + 1] = f; return f end,
         GetFrameLevel = function() return 1 end, GetStringWidth = function(s) return 6 * #(tostring(s.text or ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")) end,
@@ -272,4 +273,12 @@ check(ok and before == after, "hidden chat text is skipped without error")
 local combat = false
 for _, f in ipairs(frames) do if f.events.COMBAT_LOG_EVENT_UNFILTERED then combat = true end end
 check(not combat, "combat log is never registered")
+local logo = "Interface\\AddOns\\BGTimers\\BGTimers-icon"
+check(BGTimersMinimapButton.icon.texture == logo, "minimap button uses the logo")
+local dir = arg[1]:match("^(.*[/\\])") or ""
+local tga = io.open(dir .. "BGTimers-icon.tga", "rb")
+local head = tga and tga:read(18)
+check(head and head:byte(3) == 2 and head:byte(13) == 64 and head:byte(15) == 64 and head:byte(17) == 32
+    and tga:seek("end") == 18 + 64 * 64 * 4, "logo texture is a 64x64 32-bit TGA")
+if tga then tga:close() end
 print("FAILS: " .. fails)

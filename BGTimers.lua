@@ -40,8 +40,8 @@ local scoreInfo = { Alliance = { hist = {} }, Horde = { hist = {} } }
 -- Icons / colors
 ------------------------------------------------------------
 local ICON = {
-    clock     = "Interface\\Icons\\INV_Misc_PocketWatch_01",
-    clock2    = "Interface\\Icons\\INV_Misc_PocketWatch_02",
+    clock     = "Interface\\AddOns\\BGTimers\\BGTimers-icon",
+    clock2    = "Interface\\AddOns\\BGTimers\\BGTimers-icon",
     limit     = "Interface\\Icons\\Spell_Holy_BorrowedTime",
     flagH     = "Interface\\Icons\\INV_BannerPVP_01",
     flagA     = "Interface\\Icons\\INV_BannerPVP_02",
@@ -2580,10 +2580,10 @@ mmBG:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
 mmBG:SetPoint("TOPLEFT", 7, -5)
 
 local mmIcon = mm:CreateTexture(nil, "ARTWORK")
-mmIcon:SetSize(17, 17)
+mmIcon:SetSize(20, 20)
 mmIcon:SetTexture(ICON.clock)
-mmIcon:SetTexCoord(0.05, 0.95, 0.05, 0.95)
-mmIcon:SetPoint("TOPLEFT", 7, -6)
+mmIcon:SetPoint("TOPLEFT", 6, -5)
+mm.icon = mmIcon
 
 local mmBorder = mm:CreateTexture(nil, "OVERLAY")
 mmBorder:SetSize(53, 53)

@@ -1,12 +1,15 @@
 # BG Timers - World of Warcraft "Forever" (Classic Era based) battleground timer addon
 
 Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~3600 lines) + `BGTimers/BGTimers.toc`.
-Current version: 1.8.2. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
+Current version: 1.8.3. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
 
 ## Folders and backup
 - **Edit here (main folder):** `D:\Projects\BGTimers`. `BGTimers.lua` and `BGTimers.toc` sit at the top level.
 - **Mirror (live addon the game loads):** `C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns\BGTimers`. After editing, copy
-  only the changed `BGTimers.lua` / `BGTimers.toc` there. `CLAUDE.md` and `tests/` stay in the main folder.
+  only the changed `BGTimers.lua` / `BGTimers.toc` / `BGTimers-icon.tga` there. `CLAUDE.md`, `tests/`, the logo PNG
+  and the post page stay in the main folder.
+- **Icon (1.8.3)**: `BGTimers-icon.tga` (64x64, 32-bit uncompressed) is the stopwatch logo, used for the minimap button, the
+  .toc `IconTexture` and the clock rows. It must ship in the zip. UNVERIFIED in the live client.
 - **Git:** local repository in `D:\Projects\BGTimers`.
 - Before editing, compare the main and live files. If they differ, ask the owner which is correct before copying either way.
 
