@@ -1,7 +1,7 @@
 # BG Timers - World of Warcraft "Forever" (Classic Era based) battleground timer addon
 
 Owner: Michael. Single-file Lua 5.1 addon: `BGTimers/BGTimers.lua` (~3600 lines) + `BGTimers/BGTimers.toc`.
-Current version: 1.8.3. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
+Current version: 1.9.2. SavedVariables: `BGTimersDB`. Slash command: `/bgt` (help: `/bgt help`).
 
 ## Folders and backup
 - **Edit here (main folder):** `D:\Projects\BGTimers`. `BGTimers.lua` and `BGTimers.toc` sit at the top level.
@@ -74,6 +74,26 @@ luajit tests/harness.lua BGTimers.lua
 Prints PASS/FAIL per check and ends with "FAILS: n". Add checks for new features.
 The older Python (lupa) suite (`tests/test_bgt.py`, `requirements.txt`) is not in this folder, and Python was not found on this PC.
 Deliver builds as `BGTimers.zip` containing the `BGTimers/` folder (drop into `World of Warcraft/_classic_era_/Interface/AddOns/`).
+
+## Darkspear Islands (added in 1.9.0, not yet seen working in the live client)
+Key `dsi`: 60s base countdowns and owners, score board with NO time to win (owner had it hidden in 1.9.1: bases-only
+projections were far off in replays because flags give a large share of points), flag row (carrier, value, "next capture wins", DROPPED counting up from the drop (1.9.2), 20s respawn then
+"ANY MOMENT"). Contested bases pay nobody, so counts come from `abOwner`, not the rows.
+TEMPORARY recorder (`X.Record*`, `db.record`, `/bgt record`): records Darkspear and unrecognized battlegrounds by itself;
+the owner plays, `/reload`s, and you read `BGTimersDB.record`. Still wanted: flag value with 4 bases (owner wants it blank
+until seen) and more unclaimed dropped flags (a reset countdown waits for 1-2 more samples). Remove the recorder before the next public release.
+
+Measured from three recorded matches (2026-12-07):
+- Zone `Darkspear Islands`; bases and "Darkspear Flag" confirmed as map markers (`Neutral`, `Contested`, `<Side> Controlled`).
+- Messages: `<name> has assaulted the <base>!`, `The <Side> has taken control of the <base>!`, `<name> has defended the <base>!`,
+  `<name> has taken the flag!`, `The flag has been dropped!` (carrier's side), `<name> has captured the flag!`, `The flag has been reset.`,
+  `The <Side> has gathered <n> resources, and is near victory!` (ignored; seen at ~1600)
+- Capture 60s (16 of 16). Flag reset 20-25s after a capture (23 samples). Score widget 7467, left = Alliance, max 2000.
+- Points per ~2s tick by bases held: 2, 3, 4, 50. Flag value: 75 (1 base), 85 (2), 100 (3), 4 unseen (leave blank).
+  Match 3 confirmed 75/85 over 7 captures; a base being taken pays nobody for the flag value either.
+- No start announcement seen. An unclaimed dropped flag reset 11.5s after the drop (1 sample);
+  other drops were re-taken within 1-3s, once by the enemy side (flag can be picked up by either side).
+- Contested icons (A/H): Cove 147/149, Tower 152/154, Camp 32/34, Ruins 218/219.
 
 ## Open items / unverified
 1. AV "under attack" Herald line once produced no countdown in the live client though it works in the harness. Ask for `/bgt log chat` right after one.

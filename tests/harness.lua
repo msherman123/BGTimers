@@ -281,4 +281,151 @@ local head = tga and tga:read(18)
 check(head and head:byte(3) == 2 and head:byte(13) == 64 and head:byte(15) == 64 and head:byte(17) == 32
     and tga:seek("end") == 18 + 64 * 64 * 4, "logo texture is a 64x64 32-bit TGA")
 if tga then tga:close() end
+
+-- recorder for unknown battlegrounds
+local rdb = BGT.db()
+rdb.record = {}
+zone = "Alterac Valley"
+fire("ZONE_CHANGED_NEW_AREA"); ADV(3)
+check(#rdb.record == 0, "known battleground is not recorded")
+zone = "Darkspear Islands"
+local desc = "Uncontrolled"
+C_Map = { GetBestMapForUnit = function() return 9999 end }
+C_AreaPoiInfo = {
+    GetAreaPOIForMap = function() return { 1 } end,
+    GetAreaPOIInfo = function() return { name = "Ruins", description = desc, textureIndex = 5 } end,
+}
+fire("ZONE_CHANGED_NEW_AREA"); ADV(3)
+local function count(text)
+    local n = 0
+    for _, l in ipairs(rdb.record) do if l:find(text, 1, true) then n = n + 1 end end
+    return n
+end
+check(count("zone Darkspear Islands | map 9999") == 1, "recorder notes zone and map")
+check(count("Ruins | Uncontrolled | icon 5") == 1, "unchanged marker is written once")
+desc = "In Conflict"; ADV(3)
+check(count("Ruins | In Conflict") == 1, "marker change is written")
+fire("CHAT_MSG_BG_SYSTEM_HORDE", "The Horde has assaulted the ruins!")
+fire("CHAT_MSG_BG_SYSTEM_HORDE", SECRET)
+check(count("has assaulted the ruins") == 1 and count("CHAT_MSG_BG_SYSTEM_HORDE : <hidden>") == 1, "messages and hidden messages are recorded")
+desc = SECRET; ADV(3)
+check(count("read error") == 0, "hidden map text does not break the recorder")
+
+-- entering a match: starts with no command, even while the old zone name is still showing
+local said, realprint = {}, print
+print = function(s) said[#said + 1] = tostring(s) end
+local function told()
+    local n = 0
+    for _, s in ipairs(said) do if s:find("recording this match automatically", 1, true) then n = n + 1 end end
+    return n
+end
+local inside = false
+function IsInInstance() return inside, inside and "pvp" or "none" end
+zone, desc = "Orgrimmar", "Neutral"
+fire("ZONE_CHANGED_NEW_AREA"); ADV(3)
+rdb.record = {}
+inside = true; ADV(3)
+local early = told()
+local started = count("zone Orgrimmar") == 1
+zone = "Darkspear Islands"; ADV(20)
+print = realprint
+check(started, "recording starts on entry with no command")
+check(count("zone : Darkspear Islands") == 1, "the real zone name is recorded once it appears")
+check(early == 0 and told() == 1, "the notice appears once, after loading in")
+function IsInInstance() return true, "pvp" end
+
+-- Darkspear Islands (message wording taken from recorded matches, names made up)
+do
+    local score = { l = 0, r = 0 }
+    C_UIWidgetManager = {
+        GetTopCenterWidgetSetID = function() return 1 end,
+        GetAllWidgetsBySetID = function() return { { widgetID = 7467 } } end,
+        GetDoubleStatusBarWidgetVisualizationInfo = function()
+            return { leftBarValue = score.l, rightBarValue = score.r, leftBarMax = 2000, rightBarMax = 2000 }
+        end,
+    }
+    C_AreaPoiInfo = nil
+    zone = "Alterac Valley"; fire("ZONE_CHANGED_NEW_AREA")
+    zone = "Darkspear Islands"; fire("ZONE_CHANGED_NEW_AREA"); rdb.record = {}; ADV(3)
+    local function say(side, text) fire("CHAT_MSG_BG_SYSTEM_" .. side, text) end
+    local function row(key)
+        for _, e in ipairs(BGT.list()) do if e.key == key then return e end end
+    end
+    local function flag() return row("flag:darkspear") end
+    local function take(name, base)     -- assault, then the capture 60 seconds later
+        say("HORDE", name .. " has assaulted the " .. base .. "!"); ADV(60)
+        say("HORDE", "The Horde has taken control of the " .. base .. "!"); ADV(1)
+    end
+    local function note() return flag() and flag().note end
+
+    say("HORDE", "Tester has assaulted the Ruins!")
+    check(T["b:Ruins"] and T["b:Ruins"].fillUp and T["b:Ruins"].duration == 60, "DSI: assault starts a 60s countdown")
+    ADV(60); say("HORDE", "The Horde has taken control of the Ruins!"); ADV(1)
+    check(T["b:Ruins"].static and T["b:Ruins"].owner == "Horde", "DSI: capture shows the owner")
+
+    say("HORDE", "Campfire has taken the flag!")
+    check(flag() and flag().label == "Flag: Campfire" and note() == "worth 75" and not T["b:Camp"],
+        "DSI: carrier shown, 1 base is worth 75, a name holding a base name is not a base")
+    take("Tester", "Camp"); check(note() == "worth 85", "DSI: 2 bases worth 85")
+    take("Tester", "Shipwreck Cove"); check(note() == "worth 100", "DSI: 3 bases worth 100")
+    take("Tester", "Abandoned Tower"); check(note() == nil, "DSI: 4 bases left blank")
+    say("ALLIANCE", "Other has assaulted the Camp!")
+    check(note() == "worth 100", "DSI: a contested base stops counting for its owner")
+    say("HORDE", "Tester has defended the Camp!")
+    check(T["b:Camp"].static and T["b:Camp"].owner == "Horde" and note() == nil, "DSI: defending restores the base")
+    say("ALLIANCE", "Other has assaulted the Camp!")
+
+    score.l, score.r = 600, 1900; ADV(3)
+    check((note() or ""):find("next capture wins") ~= nil, "DSI: warns when the next capture wins")
+    local board = BGT.X.Board(BGT.list())
+    check(board and board.Alliance.score == 600 and board.Horde.score == 1900 and board.Horde.bases == 3,
+        "DSI: score board reads left as Alliance")
+    score.r = 1904; ADV(30)     -- a rising score must not produce a projection either
+    board = BGT.X.Board(BGT.list())
+    local projected = board.winner or board.eta
+    for _, e in ipairs(BGT.list()) do
+        if (e.section == "score" and e.eta) or (e.header and e.counts) then projected = true end
+    end
+    check(not projected, "DSI: no time to win anywhere")
+    score.r = 1900; ADV(3)
+    rdb.barFlip = true; ADV(3)
+    check(BGT.X.Board(BGT.list()).Alliance.score == 600, "DSI: the Arathi flip setting does not apply")
+    rdb.barFlip = nil
+
+    say("HORDE", "The flag has been dropped!")
+    check(flag() and flag().up and (note() or ""):find("DROPPED") and not (note() or ""):find("worth"),
+        "DSI: dropped flag says DROPPED, no flag value")
+    ADV(7)
+    check(flag() and flag().rem and flag().rem >= 6.5 and flag().rem <= 7.5, "DSI: dropped flag counts up from the drop")
+    local name, status = BGT.words(flag(), true)
+    check(status and status:find("DROPPED") ~= nil, "DSI: DROPPED shows in the mini view too")
+    local mini = false
+    for _, e in ipairs(BGT.mini(BGT.list())) do if e.key == "flag:darkspear" then mini = not e.fade end end
+    check(mini, "DSI: dropped flag stays visible in the mini view")
+    say("HORDE", "Tester has taken the flag!"); say("HORDE", "Tester has captured the flag!")
+    check(T["flag:darkspear"] and T["flag:darkspear"].duration == 20, "DSI: 20s respawn after a capture")
+    ADV(22); check(flag() and flag().text == "ANY MOMENT", "DSI: then 'any moment'")
+    say("NEUTRAL", "The flag has been reset."); check(not flag(), "DSI: reset clears the flag row")
+    db.mini = true; ADV(1); db.mini = false; ADV(1)
+    local recorded = 0
+    for _, l in ipairs(rdb.record) do if l:find("flag has been dropped", 1, true) then recorded = recorded + 1 end end
+    check(recorded == 1, "DSI: still recorded")
+
+    -- late join / missed messages: the map markers alone
+    local marks = { { name = "Ruins", description = "Alliance Controlled", textureIndex = 215 },
+        { name = "Camp", description = "Contested", textureIndex = 34 },
+        { name = "Shipwreck Cove", description = "Neutral", textureIndex = 145 } }
+    C_AreaPoiInfo = {
+        GetAreaPOIForMap = function() return { 1, 2, 3 } end,
+        GetAreaPOIInfo = function(_, i) return marks[i] end,
+    }
+    zone = "Alterac Valley"; fire("ZONE_CHANGED_NEW_AREA")
+    zone = "Darkspear Islands"; fire("ZONE_CHANGED_NEW_AREA"); ADV(7)
+    check(T["b:Ruins"] and T["b:Ruins"].owner == "Alliance" and T["b:Camp"] and T["b:Camp"].conflict
+        and T["b:Camp"].capturer == "Horde" and not T["b:Shipwreck Cove"], "DSI: late join reads the map")
+    tinsert, UISpecialFrames = table.insert, {}     -- WoW globals the settings window uses
+    local opened, why = pcall(SlashCmdList.BGTIMERS, "config")
+    if not opened then print(why) end
+    check(rdb.bgs.dsi and opened, "DSI: settings window opens with the new battleground")
+end
 print("FAILS: " .. fails)

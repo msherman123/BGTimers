@@ -97,7 +97,8 @@ local SECTION_ORDER = {
     wsg = { "flags", "match" },
     ab  = { "score", "bases", "match" },
     av  = { "bosses", "graveyards", "bunkers", "towers", "mines", "match" },
-    any = { "score", "bosses", "flags", "bases", "graveyards", "bunkers", "towers", "mines", "match" },
+    dsi = { "score", "flags", "bases", "match" },
+    any ={ "score", "bosses", "flags", "bases", "graveyards", "bunkers", "towers", "mines", "match" },
 }
 local KIND_SECTION = { graveyard = "graveyards", bunker = "bunkers", tower = "towers", mine = "mines" }
 
@@ -151,8 +152,27 @@ local DEFS = {
             { id = "mine",      name = "Mine ownership rows",         icon = ICON.mine },
         }, CommonTimers()),
     },
+    -- Everything below was measured in recorded Forever matches
+    dsi = {
+        name = "Darkspear Islands",
+        bases = { "Shipwreck Cove", "Abandoned Tower", "Camp", "Ruins" },
+        flagValue = { 75, 85, 100 },        -- by bases held; with 4 it has not been seen yet
+        attacker = {                        -- icon of a "Contested" marker -> who is attacking
+            [147] = "Alliance", [149] = "Horde", [152] = "Alliance", [154] = "Horde",
+            [32] = "Alliance", [34] = "Horde", [218] = "Alliance", [219] = "Horde",
+        },
+        timers = Join({
+            { id = "baseCapture", name = "Contested base capture countdown", icon = ICON.base, duration = 60, editable = true },
+            { id = "baseTaken",   name = "Base captured highlight (seconds)", icon = ICON.base, duration = 10, editable = true },
+            { id = "baseStatus",  name = "Owned-base rows",                  icon = ICON.base },
+            { id = "baseSummary", name = "Bases-held counts (in header)",    icon = ICON.base },
+            { id = "scoreBoard",  name = "Team score board",      icon = ICON.flagA },
+            { id = "flagCarrier", name = "Flag carrier and flag value",      icon = ICON.flagA },
+            { id = "flagRespawn", name = "Flag respawn after capture",       icon = ICON.flagH, duration = 20, editable = true },
+        }, CommonTimers()),
+    },
 }
-local ORDER = { "wsg", "ab", "av" }
+local ORDER = { "wsg", "ab", "av", "dsi" }
 
 local NAME2ID = {}
 for id, d in pairs(DEFS) do
@@ -288,6 +308,7 @@ local AV_BOSS = {
 -- Fixed positions so rows never jump around inside their section
 local BASE_ORDER, AV_ORDER = {}, {}
 for i, b in ipairs(AB_BASES) do BASE_ORDER[b] = i end
+for i, b in ipairs(DEFS.dsi.bases) do BASE_ORDER[b] = i end
 for i, o in ipairs(AV_OBJ) do AV_ORDER[o[1]] = i end
 local BOSS_ORDER = {
     ["Vanndar Stormpike"] = 1, ["Captain Balinda Stonehearth"] = 2,
@@ -422,6 +443,7 @@ local function LogMsg(event, text, sender)
 end
 
 local X = {}      -- helpers for chat, tooltips, slim rows and the score board
+X.msgAt = {}      -- Darkspear: base -> when a message last changed it (the map lags a moment behind)
 
 -- The client can hide ("secret") text from addons; touching it raises an error
 function X.Hidden(v)
@@ -578,6 +600,10 @@ local AB_RATE = { [0] = 0, 10 / 12, 10 / 9, 10 / 6, 10 / 3, 30 }
 -- Bases each side is earning from. A base being captured still pays its previous owner.
 local function CountBases()
     local c = { Alliance = 0, Horde = 0 }
+    if curBG == "dsi" then      -- a contested base pays nobody here, and hidden rows still count
+        for _, who in pairs(abOwner) do if c[who] then c[who] = c[who] + 1 end end
+        return c
+    end
     for key, t in pairs(timers) do
         if key:sub(1, 2) == "b:" and t.owner and c[t.owner] and not t.destroyed and (t.static or t.capturer) then
             c[t.owner] = c[t.owner] + 1
@@ -599,12 +625,12 @@ end
 
 local function UpdateScores(now)
     local p = ParseScores(CollectStrings())
-    if curBG == "ab" then
+    if curBG == "ab" or curBG == "dsi" then
         local l, r, mx = ReadScoreBar()
         if l then
-            -- left side is the Alliance unless the player flipped it with /bgt score flip
+            -- left side is the Alliance (confirmed in Darkspear; in Arathi /bgt score flip swaps it)
             local a, h = l, r
-            if db.barFlip then a, h = r, l end
+            if db.barFlip and curBG == "ab" then a, h = r, l end
             p.Alliance.res, p.Alliance.max, p.Horde.res, p.Horde.max = a, mx, h, mx
             local c = CountBases()
             p.Alliance.bases, p.Horde.bases = c.Alliance, c.Horde
@@ -630,6 +656,8 @@ local function UpdateScores(now)
                 local rate = AB_RATE[min(ps.bases, 5)] or 0
                 if rate > 0 then si.eta = max(0, (si.max - si.res) / rate) end
             end
+            -- no time to win in Darkspear: flag captures make any projection unreliable
+            if curBG == "dsi" then si.eta = nil end
         end
         if ps.reinf then
             si.reinf = ps.reinf
@@ -717,7 +745,12 @@ local ICON_MEANING = {
 }
 
 local function Classify(bgid, kind, lm)
-    local t = (lm.name .. " " .. lm.desc):lower()
+    if bgid == "dsi" then
+        local d = lm.desc:lower()
+        if d == "neutral" then return "neutral" end
+        if d == "contested" then return "contested", DEFS.dsi.attacker[lm.tex] end
+    end
+    local t =(lm.name .. " " .. lm.desc):lower()
     if t:find("destroyed") or t:find("burned") then return "destroyed", nil end
     local conflict = t:find("conflict") or t:find("contest") or t:find("attack")
         or t:find("assault") or t:find("captur")
@@ -750,10 +783,14 @@ end
 for _, b in ipairs(AB_BASES) do
     AB_TARGET[b] = { kind = "base", key = "b:" .. b, section = "bases", order = BASE_ORDER[b], icon = ICON.base }
 end
+DEFS.dsi.target = {}
+for i, b in ipairs(DEFS.dsi.bases) do
+    DEFS.dsi.target[b] = { kind = "base", key = "b:" .. b, section = "bases", order = i, icon = ICON.base }
+end
 
 local function SyncLandmarks()
-    if curBG ~= "av" and curBG ~= "ab" then return end
-    local names, targets = {}, (curBG == "av") and AV_TARGET or AB_TARGET
+    if curBG ~= "av" and curBG ~= "ab" and curBG ~= "dsi" then return end
+    local names, targets = {}, (curBG == "av" and AV_TARGET) or (curBG == "dsi" and DEFS.dsi.target) or AB_TARGET
     for o in pairs(targets) do names[#names + 1] = o end
     local hits, nh = {}, 0
     for _, lm in ipairs(ReadLandmarks()) do
@@ -780,6 +817,9 @@ local function SyncLandmarks()
     end
 
     -- apply: fix anything the chat messages did not tell us
+    for obj, at in pairs(X.msgAt) do
+        if now - at < 2 then hits[obj] = nil end    -- the marker may not have caught up yet
+    end
     for obj, lm in pairs(hits) do
         local tg = targets[obj]
         local state, who = Classify(curBG, tg.kind, lm)
@@ -820,7 +860,7 @@ local function SyncLandmarks()
                 local tid = (curBG == "av") and tg.kind or "baseCapture"
                 local verb = (curBG == "av" and (tg.kind == "bunker" or tg.kind == "tower")) and " attacking" or " capturing"
                 local label = obj .. (attacker and (" - " .. attacker .. verb) or " - in conflict")
-                if curBG == "ab" then abOwner[obj] = nil end
+                if curBG ~= "av" then abOwner[obj] = nil end
                 -- it was not in conflict a moment ago and we were here to see it begin
                 local began = prevState ~= nil and prevState ~= "contested" and prevState ~= "destroyed"
                 if began then
@@ -1028,12 +1068,46 @@ local function OnBGMessage(msg, eventFaction, sender)
         end
 
     ----------------------------------------------------------
-    elseif curBG == "ab" then
+    elseif curBG == "ab" or curBG == "dsi" then
+        local dsi = curBG == "dsi"
+        -- Darkspear flag messages first: they carry a player's name, which could contain a base name
+        if dsi and (m:find("the flag") or m:find("flag has")) then
+            local key = "flag:darkspear"
+            local icon = (eventFaction == "Horde") and ICON.flagH or ICON.flagA
+            local carrier = msg:match("^(.-) has taken the flag")
+            if carrier then
+                ClearTimer(key)
+                AddTimer("flagCarrier", key, "Flag: " .. carrier, icon, 0, FC(eventFaction),
+                    { up = true, flagSide = eventFaction, section = "flags", order = 1 })
+                Alert("flag")
+            elseif m:find("dropped") then
+                ClearTimer(key)
+                -- counts up from the drop; one unclaimed drop reset after ~11s, too few to show a countdown
+                AddTimer("flagCarrier", key, "Darkspear Flag", icon, 0, FC(eventFaction),
+                    { up = true, dropped = true, text = "DROPPED", section = "flags", order = 1 })
+            elseif m:find("has captured the flag") then
+                ClearTimer(key)
+                AddTimer("flagRespawn", key, "Flag respawns", icon, nil, COLOR.neutral,
+                    { soon = true, section = "flags", order = 1 })
+                Alert("capture")
+                CountCapture(eventFaction)
+                Notify((eventFaction or "Someone") .. " captured the Darkspear Flag!", eventFaction)
+            elseif m:find("reset") then
+                ClearTimer(key)
+            else
+                Unhandled(msg)
+            end
+            return
+        end
+
         local base
-        for _, b in ipairs(AB_BASES) do
-            if m:find(b:lower(), 1, true) then base = b; break end
+        for _, b in ipairs(dsi and DEFS.dsi.bases or AB_BASES) do
+            local find = b:lower()
+            if dsi then find = "the " .. find .. "!" end
+            if m:find(find, 1, true) then base = b; break end
         end
         if not base then return end
+        if dsi then X.msgAt[base] = GetTime() end
         local who = WhoActed(m, eventFaction)
         local key = "b:" .. base
         local order = BASE_ORDER[base]
@@ -1209,7 +1283,7 @@ local function Tick()
         end
     end
 
-    if curBG and (curBG == "av" or curBG == "ab") and now >= nextSync and db.bgs[curBG].enabled then
+    if curBG and curBG ~= "wsg" and now >= nextSync and db.bgs[curBG].enabled then
         nextSync = now + 3
         SyncLandmarks()
     end
@@ -1239,7 +1313,11 @@ local function Tick()
                     finished[key] = { at = now, winner = t.capturer, label = t.label, icon = t.icon,
                         section = t.section, order = t.order }
                 end
-                timers[key] = nil
+                if t.soon then      -- the Darkspear Flag takes 20-25s: wait for the reset message
+                    t.static, t.text, t.expireAt = true, "ANY MOMENT", now + 15
+                else
+                    timers[key] = nil
+                end
             elseif db.warn and rem <= 10 and not t.warned and not t.dim and t.duration > 15 then
                 t.warned = true
                 Alert("warn")
@@ -1263,6 +1341,15 @@ local function BuildList()
             flashUntil = t.flashUntil, winAt = t.winAt, winner = t.winner,
             started = t.start, approx = t.approx,
         }
+        if t.flagSide then      -- what a capture is worth right now; blank when not yet measured
+            local value = DEFS.dsi.flagValue[CountBases()[t.flagSide]]
+            local si = scoreInfo[t.flagSide]
+            if value then
+                e.note = (si.res and si.max and si.res + value >= si.max)
+                    and "|cffffe033next capture wins|r" or ("worth " .. value)
+            end
+        end
+        if t.dropped then e.note = "|cffffffffDROPPED|r" end     -- status word in both views
         if t.static then
             e.static, e.text, e.rem, e.dur = true, t.text, 0, 1
             entries[#entries + 1] = e
@@ -1307,11 +1394,11 @@ local function BuildList()
             end
         end
 
-        if curBG == "ab" and GetCfg(curBG, "scoreBoard").enabled then
+        if (curBG == "ab" or curBG == "dsi") and GetCfg(curBG, "scoreBoard").enabled then
             local real = scoreInfo.Alliance.res ~= nil and scoreInfo.Horde.res ~= nil   -- the game gave us real scores
             local counts = CountBases()
             local bestSide, bestEta
-            if real or tallyOn or (counts.Alliance + counts.Horde) > 0 then
+            if real or (curBG == "ab" and (tallyOn or (counts.Alliance + counts.Horde) > 0)) then
                 for _, side in ipairs({ "Alliance", "Horde" }) do
                     local key = "score:" .. side
                     if not dismissed[key] then
@@ -1397,7 +1484,7 @@ local function BuildList()
         local counts, chips
         if sid == "score" then counts = scoreNote end
         if sid == "graveyards" or sid == "bunkers" or sid == "towers" or sid == "mines"
-           or (sid == "bases" and GetCfg("ab", "baseSummary").enabled) then
+           or (sid == "bases" and GetCfg((curBG == "dsi") and "dsi" or "ab", "baseSummary").enabled) then
             local c = { Alliance = 0, Horde = 0, lost = 0 }
             for _, e in ipairs(g) do
                 if e.static and e.destroyed then c.lost = c.lost + 1
@@ -1448,6 +1535,7 @@ local function Words(e, mini)
     if e.done then status = "done" end
     -- the mini view keeps countdown rows to the name alone
     if mini and not (e.static or e.conflict or e.done) then status = nil end
+    if e.note then status = e.note end    -- flag value matters in both views
     return ShortName(name), status, timeText
 end
 
@@ -1468,6 +1556,8 @@ local function MiniList(list)
                 rank = nil                       -- flag captures are in the header strip
             elseif e.section == "score" then
                 rank = 5
+            elseif e.static and e.section == "flags" then
+                rank = 4                         -- flag dropped or about to respawn
             elseif e.static then
                 local won = e.winAt and GetTime() - e.winAt < WIN_SHOW
                 if e.flash or won then rank = 4 end     -- just captured or destroyed: show it briefly
@@ -1488,7 +1578,7 @@ local function MiniList(list)
                 local c = {}
                 for k, v in pairs(e) do c[k] = v end
                 c.rank, c.sub = rank, nil
-                if e.static and rank == 4 then   -- fade out over the last second
+                if e.static and rank == 4 and e.section ~= "flags" then   -- fade out over the last second
                     local last = max(e.flashUntil or 0, e.winAt and (e.winAt + WIN_SHOW) or 0)
                     c.fade = max(0.15, min(1, last - GetTime()))
                 end
@@ -1621,6 +1711,8 @@ function X.RowTip(e, now)
         add("Time left " .. Fmt(e.rem))
         if since then add("Started " .. since .. " ago") end
         add(e.approx and "Source: seen on the map (approximate)" or "Source: battleground message")
+    elseif e.up and e.text == "DROPPED" then
+        add("Dropped " .. Fmt(e.rem) .. " ago, nobody has picked it up")
     else
         add((e.up and "Running for " or "Time left ") .. Fmt(e.rem))
     end
@@ -2277,8 +2369,9 @@ local function MakeBoard()
     f.left, f.mid, f.right = text("LEFT", 5), text("CENTER", 0), text("RIGHT", -5)
     f:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-        GameTooltip:SetText("Arathi Basin score")
+        GameTooltip:SetText((curBG and DEFS[curBG].name or "Arathi Basin") .. " score")
         GameTooltip:AddLine("b = bases held", 0.9, 0.9, 0.9)
+
         if self.approx then GameTooltip:AddLine("~ estimated from the bases held since the match began", 0.9, 0.9, 0.9) end
         GameTooltip:Show()
     end)
@@ -2475,6 +2568,115 @@ end
 -- A hidden frame gets no OnUpdate, so timers must not be driven from the window
 -- itself. This separate always-shown frame keeps timers and warning sounds running
 -- while the window is hidden, and only draws when the window is visible.
+-- Temporary recorder for battlegrounds the addon does not know yet (Darkspear Islands):
+-- notes every message and every marker / widget change into db.record (saved on reload or logout).
+X.rec = { last = {}, next = 0 }
+
+function X.Str(v)
+    if X.Hidden(v) then return "<hidden>" end
+    return tostring(v)
+end
+
+function X.Recording()
+    if not db or forcedBG or select(2, IsInInstance()) ~= "pvp" then return false end
+    if curBG then return curBG == "dsi" end     -- keep recording until its unknowns are settled
+    local zone = GetRealZoneText()
+    return zone ~= nil and zone ~= "" and (not NAME2ID[zone] or NAME2ID[zone] == "dsi")
+end
+
+function X.Record(text)
+    db.record = db.record or {}
+    local R, rec = db.record, X.rec
+    if not rec.start then
+        rec.start, rec.last, rec.told = GetTime(), {}, false
+        local ok, mapID = false, nil
+        if C_Map and C_Map.GetBestMapForUnit then ok, mapID = pcall(C_Map.GetBestMapForUnit, "player") end
+        R[#R + 1] = string.format("=== %s | zone %s | map %s | side %s ===", date("%Y-%m-%d %H:%M:%S"),
+            X.Str(GetRealZoneText()), X.Str(ok and mapID or "?"), tostring(MySide()))
+    end
+    R[#R + 1] = string.format("[%.1f] %s", GetTime() - rec.start, text)
+    while #R > 12000 do table.remove(R, 1) end
+end
+
+-- Everything on screen that could carry objective or score information, keyed so changes show up
+function X.ReadState()
+    local S = {}
+    local function fields(info)
+        local keys = {}
+        for k, v in pairs(info) do
+            local tv = type(v)
+            if tv == "string" or tv == "number" or tv == "boolean" then keys[#keys + 1] = k end
+        end
+        table.sort(keys)
+        for i, k in ipairs(keys) do keys[i] = k .. "=" .. X.Str(info[k]) end
+        return table.concat(keys, "; ")
+    end
+    for _, p in ipairs(ReadAreaPOIs()) do
+        S["marker " .. X.Str(p.i)] = X.Str(p.name) .. " | " .. X.Str(p.desc) .. " | icon " .. X.Str(p.tex)
+    end
+    local W = C_UIWidgetManager
+    if W and W.GetAllWidgetsBySetID then
+        for _, setGetter in ipairs({ "GetTopCenterWidgetSetID", "GetBelowMinimapWidgetSetID", "GetObjectiveTrackerWidgetSetID" }) do
+            local ok, setID = pcall(W[setGetter])
+            local ok2, widgets = false, nil
+            if ok and setID then ok2, widgets = pcall(W.GetAllWidgetsBySetID, setID) end
+            for _, w in ipairs((ok2 and type(widgets) == "table") and widgets or {}) do
+                local id = (type(w) == "table") and w.widgetID or w
+                for _, getter in ipairs(WIDGET_GETTERS) do
+                    local ok3, info = pcall(W[getter], id)
+                    if ok3 and type(info) == "table" then S["widget " .. X.Str(id) .. " " .. getter] = fields(info) end
+                end
+            end
+        end
+    end
+    local V = C_VignetteInfo
+    if V and V.GetVignettes then
+        local ok, list = pcall(V.GetVignettes)
+        for _, guid in ipairs((ok and type(list) == "table") and list or {}) do
+            local ok2, info = pcall(V.GetVignetteInfo, guid)
+            if ok2 and type(info) == "table" then S["vignette " .. X.Str(guid)] = fields(info) end
+        end
+    end
+    if GetBattlefieldWinner then
+        local winner = GetBattlefieldWinner()
+        if winner ~= nil then S.winner = X.Str(winner) end
+    end
+    S.zone = X.Str(GetRealZoneText())   -- still the old zone for a moment while loading in
+    return S
+end
+
+function X.RecordTick()
+    local now = GetTime()
+    if now < X.rec.next then return end
+    X.rec.next = now + 1
+    if not X.Recording() then
+        X.rec.start = nil
+        return
+    end
+    if not X.rec.start then X.Record("start") end
+    -- say so only after the loading screen, where the line is actually seen
+    if not X.rec.told and now - X.rec.start >= 15 then
+        X.rec.told = true
+        print("|cff55ccffBG Timers:|r recording this match automatically, no command needed. Type /reload or log out afterward to save it.")
+    end
+    local ok, state = pcall(X.ReadState)
+    if not ok then
+        if X.rec.error ~= state then X.rec.error = state; X.Record("read error: " .. X.Str(state)) end
+        return
+    end
+    local last = X.rec.last
+    for k, v in pairs(state) do
+        if last[k] ~= v then X.Record(k .. " : " .. v) end
+    end
+    for k in pairs(last) do
+        if state[k] == nil then X.Record(k .. " : gone") end
+    end
+    X.rec.last = state
+    if state.winner and not last.winner then
+        print("|cff55ccffBG Timers:|r match recorded. Type /reload or log out to save it.")
+    end
+end
+
 local driver = CreateFrame("Frame")
 local acc = 0
 driver:SetScript("OnUpdate", function(_, dt)
@@ -2483,6 +2685,7 @@ driver:SetScript("OnUpdate", function(_, dt)
     if acc >= 0.1 then
         acc = 0
         Tick()
+        X.RecordTick()
         if UpdateGlow then UpdateGlow(GetTime()) end
         if frame:IsShown() then Refresh() end
     end
@@ -2521,6 +2724,7 @@ function DetectBG()
         wipe(dismissed)
         wipe(abOwner)
         wipe(avOwner)
+        wipe(X.msgAt)
         matchStart, prepSeen, lastScan = nil, false, 0
         enteredAt = GetTime()
         nextSync = enteredAt + 3
@@ -3127,6 +3331,7 @@ local debugOn = false
 ev:SetScript("OnEvent", function(_, event, arg1, arg2)
     if event:find("^CHAT_MSG") then
         if X.Hidden(arg1) then                 -- unreadable: note it and check the map soon instead
+            if X.Recording() then X.Record(event .. " : <hidden>") end
             if db and curBG then
                 LogLine("--- " .. event:gsub("^CHAT_MSG_", "") .. ": text hidden by the client")
                 nextSync = min(nextSync, GetTime() + 1)
@@ -3138,6 +3343,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
             return
         end
         if X.Hidden(arg2) then arg2 = "" end
+        if X.Recording() then X.Record(event .. " : " .. tostring(arg2 or "") .. " : " .. tostring(arg1)) end
     end
     if debugOn and event:find("^CHAT_MSG") and select(2, IsInInstance()) == "pvp" then
         print("|cff55ccffBGT debug|r", event, arg1, arg2 or "")
@@ -3191,6 +3397,9 @@ SlashCmdList["BGTIMERS"] = function(input)
         frame:SetShown(not frame:IsShown())
     elseif cmd == "config" or cmd == "options" or cmd == "settings" then
         ToggleConfig()
+    elseif cmd == "record" then
+        if arg == "clear" then db.record, X.rec.start = {}, nil end
+        print("|cff55ccffBG Timers:|r recorded lines: " .. #(db.record or {}) .. (X.Recording() and " (recording now)" or ""))
     elseif cmd == "debug" then
         debugOn = not debugOn
         print("|cff55ccffBG Timers:|r debug " .. (debugOn and "ON - battleground chat lines will be printed" or "OFF"))
@@ -3339,7 +3548,7 @@ SlashCmdList["BGTIMERS"] = function(input)
         elseif arg == "off" or DEFS[arg] then
             forcedBG = arg
         else
-            print("|cff55ccffBG Timers:|r use /bgt bg wsg | ab | av | off | auto")
+            print("|cff55ccffBG Timers:|r use /bgt bg wsg | ab | av | dsi | off | auto")
             return
         end
         DetectBG()
@@ -3388,7 +3597,7 @@ SlashCmdList["BGTIMERS"] = function(input)
         print("  /bgt config - settings")
         print("  /bgt clear - clear countdowns (keeps owned/destroyed rows); /bgt clear all clears everything")
         print("  /bgt test - add sample timers to preview the window")
-        print("  /bgt bg wsg|ab|av|off|auto - force a battleground (for testing)")
+        print("  /bgt bg wsg|ab|av|dsi|off|auto - force a battleground (for testing)")
         print("  /bgt sound - play each alert sound once to test them")
         print("  /bgt status - what the addon currently sees (start source, rows, scores)")
         print("  /bgt log chat - print that snapshot into chat instead of a window")
@@ -3405,6 +3614,7 @@ SlashCmdList["BGTIMERS"] = function(input)
         print("  /bgt map - list the map markers the game reports (for troubleshooting)")
         print("  /bgt auras - list your buffs and time left (to find the start-countdown buff)")
         print("  /bgt debug - print raw battleground chat lines (to diagnose missing timers)")
+        print("  /bgt record - lines recorded from unknown battlegrounds; /bgt record clear")
         print("  /bgt reset - wipe all saved settings and reload")
     end
 end
